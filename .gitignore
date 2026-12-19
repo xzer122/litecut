@@ -1,0 +1,11 @@
+# окружение и IDE
+.venv/
+.idea/
+__pycache__/
+*.pyc
+
+# результат сборки: exe выкладывается в релизы GitHub, а не в репозиторий
+LiteCut.exe
+build/
+dist/
+*.spec
