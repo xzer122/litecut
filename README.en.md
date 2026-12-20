@@ -64,6 +64,17 @@ The new `LiteCut.exe` appears in the project folder.
   panel on the right.
 - **Position in the frame**: drag a picture, video or text with the mouse right on the preview;
   set its size with the «Размер» (Size) slider in the panel on the right.
+- **Speed** from 0.25× to 4×: the «Скорость» (Speed) slider in the panel on the right, for main
+  track clips, overlay videos and audio. The clip gets longer or shorter on the timeline; the
+  pitch of the sound stays the same.
+- **Reverse**: the «Назад» (Reverse) checkbox in the same place plays the clip backwards, sound
+  included.
+- **Motion (keyframes)**: a picture, overlay video or text can travel across the frame and change
+  size. 1) Put the playhead where the motion starts and press «◆ Ключевой кадр» (Keyframe) or K.
+  2) Move the playhead to another moment. 3) Drag the clip on the preview or change «Размер»
+  (Size): the second keyframe is added by itself, and the clip moves from one point to the other.
+  The diamonds on the clip in the timeline are its keyframes: click a diamond to put the playhead
+  on it; «✕» in the panel removes that keyframe.
 - **Aspect ratio**: 16:9, 9:16, 1:1, 4:3 or "same as the video". Video of a different shape is
   fitted with black bars.
 - **Undo / redo** (Ctrl+Z / Ctrl+Y), up to 200 steps.
@@ -72,15 +83,18 @@ The new `LiteCut.exe` appears in the project folder.
 - **Fast export without re-encoding**: the video is copied with no quality loss and many times
   faster. Each clip starts at the nearest keyframe, so it may begin slightly earlier (usually a
   fraction of a second for phone videos). Volume and mute still work; aspect ratio and resolution
-  stay as in the source. Available when all clips come from videos of the same format and the
-  project has no extra tracks (overlays, text, audio).
+  stay as in the source. Available when all clips come from videos of the same format, the
+  project has no extra tracks (overlays, text, audio), and no clip has a changed speed or
+  «Назад» (Reverse) turned on.
 - **Compress to 20 MB** (the «Сжать до 20 МБ» button in the export window): makes a file that
   fits Discord's free upload limit (20 MB). Resolution and quality are chosen automatically from
-  the video length, and the file always comes out under 20 MB. Videos longer than about
-  15 minutes do not fit into 20 MB.
+  the video length, and the file comes out under 20 MB. Videos longer than 14:48 do not fit
+  properly: the button warns you, and «Похуй, гойда» ("whatever, go") compresses anyway — small
+  and blurry, and a very long video may still come out over 20 MB.
 - **Projects**: «Проект → Сохранить» (Project → Save) creates a `.lcut` file. Your work is also
   saved automatically and restored on the next launch. If a source file goes missing, the previous
-  version of the project is kept in `%LOCALAPPDATA%\LiteCut\восстановление-….lcut`.
+  version of the project is kept in `%LOCALAPPDATA%\LiteCut\восстановление-….lcut`. A project
+  saved by version 1.2 also opens in 1.1, but without speed, reverse and motion.
 - If you open the program a second time, it asks whether you want a second window. Autosave is
   off in the second window so it cannot overwrite the work in the first one.
 
@@ -93,10 +107,11 @@ Letter keys also work with the Russian keyboard layout.
 | Space | play / pause |
 | S | split |
 | Q / W | trim the start / end up to the playhead |
-| Delete | delete the selected clips |
+| Delete | delete the selected clips; in the media library, remove the file from the project |
 | Ctrl+D | duplicate |
 | M | mute / unmute the clip |
 | T | add text |
+| K | keyframe for the selected picture, overlay video or text |
 | ← / → | one frame back / forward (with Shift: 1 second) |
 | Home / End | go to the start / end |
 | Ctrl+Z / Ctrl+Y | undo / redo |

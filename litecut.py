@@ -37,7 +37,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 APP = "LiteCut"
-VERSION = "1.1"
+VERSION = "1.2"
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
 if IS_WIN:
@@ -60,6 +60,15 @@ PREVIEW_MIN_REGION = 0.1  # края наложений ближе этого п
 EPS_T = 1e-3              # допуск перекрытия на свободных дорожках (время в файле округлено до 4 знаков)
 MAX_V, MAX_A = 4, 3       # сколько дорожек можно поверх видео и для звука
 TEXT_MAX = 500            # самый длинный текст, символов
+SPEEDS = (0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0)
+REV_CHUNK_PREVIEW = 1.0   # регион с обратным видео при воспроизведении не длиннее этого, с
+REV_BUDGET = 250e6        # память на кадры обратного куска при экспорте, байт
+AUDIO_REV_CHUNK = 30.0    # обратный звук без видео режется на куски такой длины (секунды файла)
+SEAM_FADE = 0.005         # предпросмотр: короткое затухание на стыках ускоренного звука
+ATEMPO_EXTRA = 0.25       # atempo не выдаёт последние 0,05–0,16 с: ему дают столько секунд файла сверх нужного
+KF_EPS = 0.01             # курсор «на ключевом кадре», если ближе этого
+KF_CHUNK = 24             # регион охватывает не больше стольких ключевых кадров клипа: длина команды ffmpeg ограничена
+ANIM_KEYS = {"video": ("x", "y", "w"), "image": ("x", "y", "w"), "text": ("x", "y", "size")}
 IMAGE_FORMATS = {"image2", "png_pipe", "jpeg_pipe", "bmp_pipe", "webp_pipe", "tiff_pipe", "gif", "webp_anim"}
 FONTS = {  # ключ: (название в интерфейсе, файл в %WINDIR%\Fonts, семейство Tk, насыщенность Tk)
     "segoeuib": ("Segoe UI", "segoeuib.ttf", "Segoe UI", "bold"),
@@ -502,12 +511,18 @@ def seek_plan(m, t, exact=False):
     return ss, (t - float(ss) if pre > 0 else 0.0)
 
 
-def vtrim(skip, cut=True):
-    """Сдвиг на skip секунд назад; cut — ещё и выбросить кадры раньше этой точки (как -ss)."""
+def vtrim(skip, cut=True, speed=1.0):
+    """Сдвиг на skip секунд назад; cut — ещё и выбросить кадры раньше этой точки (как -ss).
+    speed — скорость клипа: время сжимается (2 — вдвое быстрее) до выборки кадров фильтром fps."""
+    if speed == 1:
+        if skip <= 0:
+            return ""
+        trim = f"trim=start={max(0.0, skip - 0.0005):.6f}," if cut else ""
+        return f"{trim}setpts=PTS-{skip:.6f}/TB,"
     if skip <= 0:
-        return ""
+        return f"setpts=PTS/{speed:.6g},"
     trim = f"trim=start={max(0.0, skip - 0.0005):.6f}," if cut else ""
-    return f"{trim}setpts=PTS-{skip:.6f}/TB,"
+    return f"{trim}setpts=(PTS-{skip:.6f}/TB)/{speed:.6g},"
 
 
 def atrim_head(skip):
@@ -732,12 +747,181 @@ class WaveOut:
 
 # ------------------------------------------- дорожки, текст и сборка кадра
 
+def speed_of(c):
+    return float(c.get("speed", 1.0))
+
+
+def is_rev(c):
+    return bool(c.get("rev"))
+
+
+def clen(c):
+    """Длина клипа на таймлайне (главная дорожка или свободная): in/out — секунды файла."""
+    return (c["out"] - c["in"]) / speed_of(c)
+
+
 def ilen(it):
-    return it["out"] - it["in"]
+    return clen(it)
 
 
 def item_end(it):
-    return it["start"] + it["out"] - it["in"]
+    return it["start"] + ilen(it)
+
+
+def src_at(c, u):
+    """Секунда файла через u секунд таймлайна от начала клипа (с учётом скорости и «Назад»)."""
+    return c["out"] - u * speed_of(c) if is_rev(c) else c["in"] + u * speed_of(c)
+
+
+def src_span(c, u0, u1):
+    """(меньшая, большая) секунда файла для отрезка таймлайна [u0, u1] от начала клипа."""
+    a, b = src_at(c, u0), src_at(c, u1)
+    return (a, b) if a <= b else (b, a)
+
+
+def speed_label(s):
+    return f"{s:g}".replace(".", ",") + "×"  # 0,5×  1×  1,25×
+
+
+def speed_suffix(c):
+    """Хвост подписи клипа на таймлайне: « · 0,5× · назад»."""
+    s = speed_of(c)
+    return (f" · {speed_label(s)}" if abs(s - 1) > 1e-9 else "") + (" · назад" if is_rev(c) else "")
+
+
+def atempo_chain(s):
+    """Фильтры atempo для скорости s (с запятой в конце; пусто для 1×). Каждый множитель в [0.5, 2]:
+    так звук смешивается, а не выбрасывается кусками."""
+    if abs(s - 1) < 1e-9:
+        return ""
+    n = max(1, math.ceil(abs(math.log2(s)) - 1e-9))
+    return ",".join([f"atempo={s ** (1 / n):.6f}"] * n) + ","
+
+
+def rev_chunk(w, h, fps, cap=2.0):
+    """Длина региона с обратным слоем w×h при экспорте, с: reverse держит в памяти все кадры куска
+    (около 2,5 байта на пиксель кадра), так что кусок — в пределах REV_BUDGET."""
+    return clamp(REV_BUDGET / (w * h * 2.5 * max(parse_rate(fps), 1.0)), 0.25, cap)
+
+
+def clone(d):
+    """Глубокая копия клипа (только простые значения): у копии свои списки."""
+    return json.loads(json.dumps(d))
+
+
+# Ключевые кадры картинки, видео поверх и текста: {"t", "x", "y", "w"} или {"t", "x", "y", "size"},
+# t — секунды таймлайна от начала клипа (клип переносят — движение едет вместе с ним), по возрастанию.
+# Пока кадры есть, обычные x, y, w | size для картинки не используются: это запас на случай, если кадры уберут.
+
+def kf_at(it, u):
+    """x, y, w|size в момент u (секунды от начала клипа): линейно между кадрами, до первого и после
+    последнего — постоянно; без кадров — обычные значения."""
+    keys, kf = ANIM_KEYS[it["kind"]], it.get("kf") or []
+    if not kf:
+        return {k: it[k] for k in keys}
+    if u <= kf[0]["t"]:
+        return {k: kf[0][k] for k in keys}
+    for a, b in zip(kf, kf[1:]):
+        if u <= b["t"]:
+            r = (u - a["t"]) / (b["t"] - a["t"])
+            return {k: a[k] + (b[k] - a[k]) * r for k in keys}
+    return {k: kf[-1][k] for k in keys}
+
+
+def kf_on(it, u):
+    """Курсор на клипе: u секунд от его начала, клип виден в кадре на паузе."""
+    return 0.0 <= u < ilen(it)
+
+
+def kf_find(it, u):
+    """Номер ключевого кадра не дальше KF_EPS от u (ближайшего) или None."""
+    best = min(((abs(k["t"] - u), i) for i, k in enumerate(it.get("kf") or [])), default=None)
+    return best[1] if best is not None and best[0] <= KF_EPS else None
+
+
+def kf_set(it, u, **vals):
+    """Ключевой кадр в момент u (уже стоящий рядом или новый — со значениями, которые там сейчас),
+    затем в него пишутся vals."""
+    kf = it.setdefault("kf", [])
+    i = kf_find(it, u)
+    if i is None:
+        k = {"t": round(u, 4), **kf_at(it, u)}
+        i = bisect.bisect_left([q["t"] for q in kf], k["t"])
+        kf.insert(i, k)
+    kf[i].update(vals)
+    return kf[i]
+
+
+def kf_remove(it, i):
+    """Убирает кадр i; после последнего клип остаётся там, где этот кадр его держал."""
+    k = it["kf"].pop(i)
+    if not it["kf"]:
+        it.update({q: k[q] for q in ANIM_KEYS[it["kind"]]})
+        it["kf"] = []
+
+
+def kf_clear(it, u):
+    """Убирает все кадры; клип остаётся таким, каким был в момент u."""
+    it.update(kf_at(it, clamp(u, 0.0, ilen(it))))
+    it["kf"] = []
+
+
+def kf_inside(it):
+    """Сколько ключевых кадров лежит на самом клипе (их рисует таймлайн)."""
+    n = ilen(it)
+    return sum(1 for k in it.get("kf") or [] if -KF_EPS <= k["t"] <= n + KF_EPS)
+
+
+def kf_prune(it):
+    """После обрезки или разреза: кадры за краями клипа не нужны, кроме ближайшего с каждой стороны
+    (движение внутри не меняется). Если на клипе кадров не осталось и все лежат по одну сторону —
+    клип и так стоит на месте: кадры убираются."""
+    kf = it.get("kf")
+    if not kf:
+        return
+    n = ilen(it)
+    before = [k for k in kf if k["t"] < -KF_EPS]
+    after = [k for k in kf if k["t"] > n + KF_EPS]
+    inside = [k for k in kf if -KF_EPS <= k["t"] <= n + KF_EPS]
+    if not inside and not (before and after):
+        kf_clear(it, 0.0)
+        return
+    keep = before[-1:] + inside + after[:1]
+    if len(keep) != len(kf):
+        it["kf"] = keep
+
+
+def kf_fs_ref(it, h):
+    """Текст с ключевыми кадрами: размер шрифта для обводки и промежутка между строками — один на весь
+    клип (drawtext не меняет их по ходу), средний между самым маленьким и самым большим."""
+    sizes = [k["size"] for k in it["kf"]]
+    return max(4, int(round(h * (min(sizes) + max(sizes)) / 2)))
+
+
+def kf_expr(kf, key, off, dur, mul=1.0):
+    """ffmpeg-выражение от t (секунды от начала региона) для mul × значение key в момент off + t.
+    Берутся только отрезки, задевающие [0, dur]."""
+    def lin(a, b):
+        q = (b[key] - a[key]) / (b["t"] - a["t"])
+        return f"{(a[key] + q * (off - a['t'])) * mul:.6f}{q * mul:+.6f}*t"
+    pieces = []  # (конец в секундах региона или None, выражение)
+    if off < kf[0]["t"]:
+        pieces.append((kf[0]["t"] - off, f"{kf[0][key] * mul:.6f}"))
+    for a, b in zip(kf, kf[1:]):
+        if b["t"] - off > 0 and a["t"] - off < dur:
+            pieces.append((b["t"] - off, lin(a, b)))
+    pieces.append((None, f"{kf[-1][key] * mul:.6f}"))
+    out = []
+    for end, e in pieces:
+        if end is not None and end <= 0:
+            continue
+        out.append((end, e))
+        if end is None or end >= dur:
+            break
+    expr = out[-1][1]
+    for end, e in reversed(out[:-1]):
+        expr = f"if(lt(t,{end:.6f}),{e},{expr})"
+    return expr
 
 
 def group(it):
@@ -800,70 +984,119 @@ def text_file(dirpath, text):
     return name
 
 
-def drawtext_args(it, w, h, text_dir):
+def drawtext_args(it, w, h, text_dir, vals=None, anim=None):
+    """vals — x, y, size в этот момент (kf_at; без них — из самого клипа); anim — (кадры, u0, dur):
+    положение и размер меняются по ходу региона (выражения от t)."""
     text = str(it.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
     font = font_file(it.get("font"))
     if not text.strip() or not font:
         return ""  # рисовать нечего — слой пропускается
-    fs = max(4, int(round(it["size"] * h)))
+    v = vals or it
+    fs = max(4, int(round(v["size"] * h)))
+    ref = kf_fs_ref(it, h) if it.get("kf") else fs  # обводка и промежуток строк — постоянные (целые числа)
+    if anim:
+        kf, u0, dur = anim
+        size = f"fontsize='max(4,round({kf_expr(kf, 'size', u0, dur, mul=h)}))'"
+    else:
+        size = f"fontsize={fs}"
     o = [f"fontfile='{ff_quote_path(font)}'", f"textfile={text_file(text_dir, text)}", "expansion=none",
-         "text_align=C", f"fontsize={fs}", f"line_spacing={round(fs * 0.1)}", f"fontcolor=0x{it['color'][1:]}"]
+         "text_align=C", size, f"line_spacing={round(ref * 0.1)}", f"fontcolor=0x{it['color'][1:]}"]
     if it.get("outline"):
-        o += [f"borderw={max(1, round(fs / 14))}", "bordercolor=black"]
-    o += [f"x={round(it['x'] * w)}-text_w/2", f"y={round(it['y'] * h)}-text_h/2"]
+        o += [f"borderw={max(1, round(ref / 14))}", "bordercolor=black"]
+    if anim:
+        o += [f"x='round({kf_expr(kf, 'x', u0, dur, mul=w)})-text_w/2'",
+              f"y='round({kf_expr(kf, 'y', u0, dur, mul=h)})-text_h/2'"]
+    else:
+        o += [f"x={round(v['x'] * w)}-text_w/2", f"y={round(v['y'] * h)}-text_h/2"]
     return "drawtext=" + ":".join(o)
+
+
+def _cout(m, cin, cout):
+    return cout if cout is not None else float((m or {}).get("duration") or cin)
 
 
 class Layer:
     """Один видимый клип внутри региона."""
-    __slots__ = ("kind", "m", "uid", "start", "cin", "it")
+    __slots__ = ("kind", "m", "uid", "start", "cin", "it", "cout", "speed", "rev")
 
-    def __init__(self, kind, m, uid, start, cin, it):
+    def __init__(self, kind, m, uid, start, cin, it, cout=None, speed=1.0, rev=False):
         # kind: main | video | image | text; m: файл (у текста None); start: начало клипа на таймлайне;
-        # cin: его «in»; it: копия элемента (у главной дорожки None)
+        # cin, cout: его «in» и «out» (секунды файла); it: копия элемента (у главной дорожки None);
+        # speed, rev: скорость и «Назад»
         self.kind, self.m, self.uid, self.start, self.cin, self.it = kind, m, uid, start, cin, it
+        self.cout, self.speed, self.rev = _cout(m, cin, cout), float(speed), bool(rev)
 
 
 class Sound:
     """Один источник звука внутри региона."""
-    __slots__ = ("m", "uid", "start", "cin", "volume")
+    __slots__ = ("m", "uid", "start", "cin", "volume", "cout", "speed", "rev", "proxy")
 
-    def __init__(self, m, uid, start, cin, volume):
+    def __init__(self, m, uid, start, cin, volume, cout=None, speed=1.0, rev=False):
         self.m, self.uid, self.start, self.cin, self.volume = m, uid, start, cin, volume
+        self.cout, self.speed, self.rev = _cout(m, cin, cout), float(speed), bool(rev)
+        self.proxy = None  # экспорт: звук с изменённой скоростью, заранее собранный в файл (s16le)
+
+
+def x_src(x, u):
+    """Секунда файла через u секунд таймлайна от начала клипа (для Layer и Sound)."""
+    return x.cout - u * x.speed if x.rev else x.cin + u * x.speed
+
+
+def still_src(x, u, F):
+    """Секунда файла для кадра на паузе в момент u от начала клипа — тот же кадр, что показывает
+    воспроизведение с частотой F. У обычного клипа (1×, вперёд) — как раньше."""
+    if x.speed == 1 and not x.rev:
+        return x_src(x, u)
+    v = u + 0.5 / F
+    t = x.cout - v * x.speed if x.rev else x.cin + v * x.speed
+    return clamp(t, x.cin, max(x.cin, x.cout - 1.0 / (x.m.get("fps") or 30.0)))
 
 
 class Region:
     """Участок таймлайна, на котором набор клипов не меняется и каждый клип занимает его целиком."""
-    __slots__ = ("t0", "t1", "visual", "sounds", "hint")
+    __slots__ = ("t0", "t1", "visual", "sounds", "hint", "pf")
 
     def __init__(self, t0, t1, visual, sounds, hint):
         self.t0, self.t1, self.visual, self.sounds, self.hint = t0, t1, visual, sounds, hint  # visual: снизу вверх
+        self.pf = 25.0  # частота кадров предпросмотра (для кадра на паузе)
 
     @property
     def dur(self):
         return self.t1 - self.t0
 
+    def local(self, x):
+        """Секунды таймлайна от начала клипа до начала региона (для Layer и Sound)."""
+        return max(0.0, self.t0 - x.start)
+
     def src(self, x):
         """Секунда файла в начале региона (для Layer и Sound)."""
-        return x.cin + max(0.0, self.t0 - x.start)
+        return x_src(x, self.local(x))
 
     def cut(self, t):
-        return Region(t, self.t1, self.visual, self.sounds, self.hint)
+        rg = Region(t, self.t1, self.visual, self.sounds, self.hint)
+        rg.pf = self.pf
+        return rg
 
     @property
     def simple(self):
         """Хватает старого пути с одним файлом."""
-        return len(self.visual) == 1 and self.visual[0].kind == "main"
+        return (len(self.visual) == 1 and self.visual[0].kind == "main" and self.visual[0].speed == 1
+                and not self.visual[0].rev)
 
     def key(self):
         """Ключ для кэша кадров на паузе: только простые значения, никаких словарей файлов."""
         out = []
         for ly in self.visual:
             d = {"k": ly.kind, "m": ly.m["id"] if ly.m else None,
-                 "s": round(self.src(ly), 3) if ly.kind in ("main", "video") else 0}
+                 "s": round(still_src(ly, self.local(ly), self.pf), 3) if ly.kind in ("main", "video") else 0}
             if ly.it:
                 d.update({k: ly.it[k] for k in ("x", "y", "w", "text", "font", "size", "color", "outline")
                           if k in ly.it})
+                kf = ly.it.get("kf")
+                if kf:  # движется: положение и размер в этот момент (у текста ещё и обводка от всех кадров)
+                    d.update({k: round(v, 4) for k, v in kf_at(ly.it, self.local(ly)).items()})
+                    if ly.kind == "text":
+                        d["ref"] = [min(k["size"] for k in kf), max(k["size"] for k in kf)]
             out.append(d)
         return json.dumps(out, sort_keys=True, ensure_ascii=False)
 
@@ -872,12 +1105,13 @@ def regions_from_segs(segs):
     """Регионы из старого списка кусков главной дорожки (ExportJob, вызванный без регионов)."""
     out, t = [], 0.0
     for i, s in enumerate(segs):
-        m, d, uid = s["m"], s["out"] - s["in"], f"seg{i}"
+        m, d, uid = s["m"], clen(s), f"seg{i}"
+        sp, rv = speed_of(s), is_rev(s)
         rg = Region(t, t + d, [], [], "")
         if m["hasVideo"]:
-            rg.visual.append(Layer("main", m, uid, t, s["in"], None))
+            rg.visual.append(Layer("main", m, uid, t, s["in"], None, cout=s["out"], speed=sp, rev=rv))
         if audible(m, s):
-            rg.sounds.append(Sound(m, uid, t, s["in"], s["volume"]))
+            rg.sounds.append(Sound(m, uid, t, s["in"], s["volume"], cout=s["out"], speed=sp, rev=rv))
         out.append(rg)
         t += d
     return out
@@ -890,9 +1124,10 @@ class Inputs:
         self.fps, self.exact, self.still, self.threads = fps, exact, still, threads
         self.args, self.keys = [], {}
 
-    def add(self, m, src, dur):
-        """-> (номер входа, head): сколько секунд отрезать фильтром от начала этого входа."""
-        key = (m["id"], "img") if m.get("image") else (m["id"], round(src, 6))
+    def add(self, m, src, span):
+        """-> (номер входа, head): сколько секунд отрезать фильтром от начала этого входа.
+        src — первая нужная секунда файла, span — сколько секунд файла нужно (с учётом скорости)."""
+        key = (m["id"], "img") if m.get("image") else (m["id"], round(src, 6), round(span, 6))
         if key in self.keys:
             return self.keys[key]
         th = ["-threads", str(self.threads)] if self.threads else []
@@ -906,14 +1141,24 @@ class Inputs:
             pre = min(src, 0.6 if self.still else max(0.1, 1.2 / (m.get("fps") or 30.0)))
             ss, skip = seek_plan(m, src - pre, exact=self.exact)
             head = skip + pre
-            a = th + ["-ss", ss, "-t", f"{head + dur + 0.1:.6f}", "-i", m["path"]]
+            a = th + ["-ss", ss, "-t", f"{head + span + 0.1:.6f}", "-i", m["path"]]
         self.args += a
         self.keys[key] = (len(self.keys), head)
         return self.keys[key]
 
+    def add_raw(self, path, off, dur):
+        """Звук без сжатия (s16le, 48 кГц, стерео) с секунды off -> номер входа. Поиск в нём точный до сэмпла."""
+        key = ("raw", path, round(off, 6))
+        if key not in self.keys:
+            self.args += ["-f", "s16le", "-ar", "48000", "-ac", "2", "-ss", f"{off:.6f}", "-t", f"{dur + 0.1:.6f}",
+                          "-i", path]
+            self.keys[key] = (len(self.keys), 0.0)
+        return self.keys[key][0]
 
-def region_video_graph(rg, src_of, w, h, fps, nframes, dur, inp, text_dir, fast, out_fmt):
-    """Кадр региона: чёрный фон нужной длины, главное видео, затем наложения по номеру дорожки."""
+
+def region_video_graph(rg, local_of, w, h, fps, nframes, dur, inp, text_dir, fast, out_fmt):
+    """Кадр региона: чёрный фон нужной длины, главное видео, затем наложения по номеру дорожки.
+    local_of(ly) — секунды таймлайна от начала клипа до начала региона."""
     F = parse_rate(fps)
     flags = ":flags=fast_bilinear" if fast else ""
     nfr = int(math.ceil(dur * F - 1e-6)) + 1  # сколько кадров должна дать повторяемая картинка
@@ -921,53 +1166,122 @@ def region_video_graph(rg, src_of, w, h, fps, nframes, dur, inp, text_dir, fast,
     b = 0
     for k, ly in enumerate(rg.visual):
         if ly.kind == "text":
-            dt = drawtext_args(ly.it, w, h, text_dir)
+            kf = ly.it.get("kf")
+            if kf and not inp.still:  # движется: положение и размер — выражения от времени региона
+                dt = drawtext_args(ly.it, w, h, text_dir, anim=(kf, local_of(ly), dur))
+            else:
+                dt = drawtext_args(ly.it, w, h, text_dir, vals=kf_at(ly.it, local_of(ly)) if kf else None)
             if dt:
                 parts.append(f"[b{b}]{dt}[b{b + 1}]")
                 b += 1
             continue
         m = ly.m
-        src = src_of(ly)
-        idx, head = inp.add(m, src, dur)
+        u0 = local_of(ly)
+        rev = ""
         if m.get("image"):
+            idx, _head = inp.add(m, 0.0, dur)
             pre = f"[{idx}:{m['vindex']}]"
             tail = f",loop=loop=-1:size=1:start=0,fps={fps}:start_time=0,trim=end_frame={nfr}"
+        elif ly.rev and not inp.still:
+            # Обратный ход без памяти на весь клип: кадры региона берутся вперёд с частотой вывода (их ровно
+            # nframes), и reverse переворачивает только их. top — секунда файла в начале региона, A — в конце.
+            s = ly.speed
+            top = ly.cout - u0 * s
+            A = top - nframes * s / F
+            lo = max(A, 0.0)
+            idx, head = inp.add(m, lo, nframes * s / F)
+            shift = head - (lo - A)
+            # tpad: если top дальше конца видеопотока (звук длиннее видео), кадров всё равно ровно nframes —
+            # перевёрнутый клип начинается с последнего кадра, в такт со своим звуком
+            pre = (f"[{idx}:{m['vindex']}]setpts=(PTS-{shift:.6f}/TB)/{s:.6g},fps={fps}:start_time=0,"
+                   f"tpad=stop_mode=clone:stop_duration={nframes / F + 1:.3f},trim=end_frame={nframes},")
+            tail, rev = "", ",reverse"  # reverse — после масштабирования: в памяти кадры размера слоя
         else:
             # Первый кусок клипа начинается с его первого кадра (как -ss). В продолжении кадры перед src
             # не выбрасываются: fps сам отбросит лишние и возьмёт на каждое место тот же кадр, что и при
             # непрерывном чтении, — на стыке кусков кадр не пропадает и не повторяется.
-            cut = inp.still or src <= ly.cin + 1e-9
+            s = 1.0 if inp.still else ly.speed
+            src = still_src(ly, u0, rg.pf) if inp.still else x_src(ly, u0)
+            idx, head = inp.add(m, src, dur * s)
+            if inp.still and (ly.speed != 1 or ly.rev):
+                # кадр, внутри которого src, — как при воспроизведении: fps берёт последний кадр, начавшийся
+                # раньше середины своего места, а src сдвинут ровно на эту середину
+                move = f"setpts=PTS-({head:.6f}-{0.5 / F:.6f})/TB,"
+            else:
+                move = vtrim(head, inp.still or u0 <= 1e-9, s)
             pre = (f"[{idx}:{m['vindex']}]" + ("tpad=stop_mode=clone:stop_duration=1," if inp.still else "")
-                   + vtrim(head, cut) + f"fps={fps}:start_time=0,")
+                   + move + f"fps={fps}:start_time=0,")
             tail = ""
         if ly.kind == "main":
-            parts.append(f"{pre}{fit_filter(w, h, fast=fast, m=m)}{tail}[l{k}]")
+            parts.append(f"{pre}{fit_filter(w, h, fast=fast, m=m)}{tail}{rev}[l{k}]")
             parts.append(f"[b{b}][l{k}]overlay=eof_action=pass:shortest=0:format=yuv420[b{b + 1}]")
         else:
             it = ly.it
-            ow = even(it["w"] * w)
-            oh = even(ow * m["height"] / max(1, m["width"]))
-            x, y = round(it["x"] * w - ow / 2), round(it["y"] * h - oh / 2)
-            parts.append(f"{pre}{sar_fix(m)}scale={ow}:{oh}{flags}{tail}[l{k}]")
-            parts.append(f"[b{b}][l{k}]overlay=x={x}:y={y}:eof_action=pass:shortest=0:format=yuv420[b{b + 1}]")
+            kf = it.get("kf")
+            mw, mh = max(1, m["width"]), m["height"]
+            if kf and not inp.still:
+                # Движется: картинка один раз сжимается до самого большого размера в регионе, затем каждый кадр —
+                # до своего. Ширина, высота и угол считаются так же, как в неподвижном случае (even, round).
+                we = kf_expr(kf, "w", u0, dur, mul=w)
+                sw = f"max(2,2*round(({we})/2))"
+                sh = f"max(2,2*round(ow*{mh}/{mw}/2))"
+                xe = f"round({kf_expr(kf, 'x', u0, dur, mul=w)}-({sw})/2)"
+                ye = f"round({kf_expr(kf, 'y', u0, dur, mul=h)}-max(2,2*round(({sw})*{mh}/{mw}/2))/2)"
+                big = max([kf_at(it, u0)["w"], kf_at(it, u0 + dur)["w"]] +
+                          [q["w"] for q in kf if u0 < q["t"] < u0 + dur])
+                maxw = even(big * w)
+                maxh = even(maxw * mh / mw)
+                parts.append(f"{pre}{sar_fix(m)}scale={maxw}:{maxh}{flags}{tail}{rev},"
+                             f"scale=w='{sw}':h='{sh}':eval=frame{flags}[l{k}]")
+                parts.append(f"[b{b}][l{k}]overlay=x='{xe}':y='{ye}':eval=frame:eof_action=pass:shortest=0:"
+                             f"format=yuv420[b{b + 1}]")
+            else:
+                v = kf_at(it, u0) if kf else it  # кадр на паузе: положение и размер в этот момент
+                ow = even(v["w"] * w)
+                oh = even(ow * mh / mw)
+                x, y = round(v["x"] * w - ow / 2), round(v["y"] * h - oh / 2)
+                parts.append(f"{pre}{sar_fix(m)}scale={ow}:{oh}{flags}{tail}{rev}[l{k}]")
+                parts.append(f"[b{b}][l{k}]overlay=x={x}:y={y}:eof_action=pass:shortest=0:format=yuv420[b{b + 1}]")
         b += 1
     # trim — последний фильтр, после всех наложений: так кадров ровно nframes
     parts.append(f"[b{b}]trim=end_frame={nframes},setpts=PTS-STARTPTS,format={out_fmt},setsar=1[v]")
     return ";".join(parts)
 
 
-def region_audio_graph(rg, src_of, dur, inp):
-    """Звук региона: каждый источник ровно dur секунд, несколько — простая сумма (amix normalize=0)."""
+def region_audio_graph(rg, local_of, dur, inp):
+    """Звук региона: каждый источник ровно dur секунд, несколько — простая сумма (amix normalize=0).
+    local_of(s) — секунды таймлайна от начала клипа до начала региона."""
     parts, labels = [], []
+    fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
     for j, s in enumerate(rg.sounds):
-        idx, head = inp.add(s.m, src_of(s), dur)
+        u0 = local_of(s)
+        end = f"volume={s.volume:.4f},apad,atrim=duration={dur:.6f}[s{j}]"
+        if s.proxy:  # экспорт: звук с другой скоростью уже собран целиком — стыки регионов совпадают бит в бит
+            idx = inp.add_raw(s.proxy, u0, dur)
+            parts.append(f"[{idx}:a]{fmt}{end}")
+            labels.append(f"[s{j}]")
+            continue
+        sp = s.speed
+        if s.rev:  # с другой скоростью — чуть дальше вниз по файлу: хвост atempo уйдёт в обрезку
+            top = s.cout - u0 * sp
+            lo = max(0.0, top - dur * sp - (ATEMPO_EXTRA if abs(sp - 1) > 1e-9 else 0.0))
+            span = top - lo
+        else:
+            lo, span = x_src(s, u0), dur * sp
+        idx, head = inp.add(s.m, lo, span)
         # aresample до обрезки начала: так стык совпадает с непрерывным чтением файла бит в бит.
         # min_comp: после -ss в .m4a первый кусок звука бывает на доли миллисекунды позже нужного места;
         # без него swr дополняет тишиной только разрыв от 1 мс, и весь кусок съезжает раньше.
         cut = f"atrim=start={head:.6f},asetpts=PTS-STARTPTS," if head > 0 else ""
+        # «Назад»: apad до обрезки — если звук кончается раньше top, кусок начинается с тишины, а не раньше времени
+        back = f"apad,atrim=duration={span:.6f},asetpts=PTS-STARTPTS,areverse," if s.rev else ""
+        # предпросмотр с другой скоростью: atempo на каждом стыке начинается заново — короткое затухание
+        # вместо щелчка (в экспорте такого звука нет: там он собран заранее)
+        fade = (f"afade=t=in:d={SEAM_FADE},afade=t=out:st={max(0.0, dur - SEAM_FADE):.6f}:d={SEAM_FADE},"
+                if abs(sp - 1) > 1e-9 else "")
+        tempo = f"apad=pad_dur={ATEMPO_EXTRA},{atempo_chain(sp)}" if abs(sp - 1) > 1e-9 else ""
         parts.append(f"[{idx}:{s.m['aindex']}]aresample=48000:first_pts=0:min_comp=0.00001,{cut}"
-                     f"aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
-                     f"volume={s.volume:.4f},apad,atrim=duration={dur:.6f}[s{j}]")
+                     f"{fmt}{back}{tempo}{fade}{end}")
         labels.append(f"[s{j}]")
     if not labels:
         return f"anullsrc=r=48000:cl=stereo,atrim=duration={dur:.6f}[a]"
@@ -991,14 +1305,14 @@ def region_video_cmd(ffmpeg, rg, pw, ph, fps, text_dir):
     # по два потока декодера на вход: процесс с тремя HD-файлами занимает ~170 МБ, а не ~415 МБ
     inp = Inputs(f"{fps:.4f}", threads=2)
     n = max(1, int(math.ceil(rg.dur * fps - 1e-6)))
-    g = region_video_graph(rg, rg.src, pw, ph, f"{fps:.4f}", n, rg.dur, inp, text_dir, True, "rgb24")
+    g = region_video_graph(rg, rg.local, pw, ph, f"{fps:.4f}", n, rg.dur, inp, text_dir, True, "rgb24")
     return base + inp.args + ["-filter_complex", g, "-map", "[v]", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
 
 
 def region_audio_cmd(ffmpeg, rg):
     """Звук региона для предпросмотра (s16le, 48 кГц, стерео). Всегда через граф: на каждом стыке есть разгон."""
     inp = Inputs("25", threads=2)
-    g = region_audio_graph(rg, rg.src, rg.dur, inp)
+    g = region_audio_graph(rg, rg.local, rg.dur, inp)
     return [ffmpeg, "-hide_banner", "-nostdin", "-v", "error"] + inp.args + \
         ["-filter_complex", g, "-map", "[a]", "-acodec", "pcm_s16le", "-f", "s16le", "-"]
 
@@ -1009,7 +1323,7 @@ def extract_composite(ffmpeg, rg, w, h, text_dir):
         return None
     inp = Inputs("25", still=True, threads=2)
     try:
-        g = region_video_graph(rg, rg.src, w, h, "25", 1, rg.dur, inp, text_dir, False, "rgb24")
+        g = region_video_graph(rg, rg.local, w, h, "25", 1, rg.dur, inp, text_dir, False, "rgb24")
     except OSError as e:  # не удалось записать файл с текстом
         log.warning("кадр: %s", e)
         return None
@@ -1343,6 +1657,8 @@ QUALITY = {  # crf, preset x264, битрейт звука
 }
 DISCORD_LIMIT = 20 * 1000 * 1000  # бесплатный Discord принимает файлы до 20 МБ (с августа 2026)
 MIN_VIDEO_KBPS = 100  # ниже этого видео превращается в кашу — такое сжатие не предлагаем
+FORCE_MIN_VIDEO_KBPS = 24  # нижний предел, когда пользователь всё равно решил сжать длинное видео
+SIZE_MARGIN = 0.962  # доля лимита на видео и звук; остальное — запас на неточность кодировщика
 
 
 def rate_arg(f):
@@ -1368,19 +1684,35 @@ def mp4_overhead(total, fps):
     return total * (fps + 48000 / 1024) * 14 + 64 * 1024
 
 
-def size_plan(total, aspect, src_short, src_fps, limit=DISCORD_LIMIT, src_kbps=None):
+def size_plan(total, aspect, src_short, src_fps, limit=DISCORD_LIMIT, src_kbps=None, force=False):
     """Разрешение, частота кадров и битрейты, чтобы видео длиной total секунд уложилось в limit байт.
 
     Возвращает None, если видео слишком длинное и в такой размер помещается только каша.
+    force — пользователь всё равно хочет сжать: тогда мелкая картинка, 15 к/с и моно-звук.
     src_kbps — битрейт исходников: короткое видео не раздуваем больше него.
     """
     total = max(total, 0.1)
     fps = size_fps(src_fps)
-    budget = (limit * 0.96 - mp4_overhead(total, parse_rate(fps))) * 8 / 1000 / total  # кбит/с на всё
+    budget = (limit * SIZE_MARGIN - mp4_overhead(total, parse_rate(fps))) * 8 / 1000 / total  # кбит/с на всё
     ak = 128 if budget >= 1000 else 96 if budget >= 500 else 64
     vk = int(budget - ak)
     if vk < MIN_VIDEO_KBPS:
-        return None
+        if not force:
+            return None
+        ak = 48 if budget >= 120 else 32
+        vk = max(int(budget - ak), FORCE_MIN_VIDEO_KBPS)
+        k = math.ceil(parse_rate(fps) / 15.5)  # вдвое меньше кадров — каждый получает вдвое больше битов
+        if k > 1:
+            num, _, den = fps.partition("/")
+            fps = f"{num}/{int(den or 1) * k}"
+        short = 240 if vk >= 60 else 144
+        if src_short:
+            short = max(16, min(short, int(src_short)))
+        if aspect >= 1:
+            w, h = even(short * aspect), even(short)
+        else:
+            w, h = even(short), even(short / aspect)
+        return {"w": w, "h": h, "fps": fps, "vk": vk, "ak": ak, "force": True, "mono": True}
     vk = min(vk, 8000)
     short = next(s for lim, s in ((3500, 1080), (1600, 720), (900, 540), (600, 480), (0, 360)) if vk >= lim)
     if src_short:
@@ -1398,7 +1730,7 @@ def size_plan_max_total(limit=DISCORD_LIMIT, src_fps=30.0):
     """Самое длинное видео (в целых секундах), которое ещё можно сжать в limit байт."""
     fps = parse_rate(size_fps(src_fps))
     per_sec = (MIN_VIDEO_KBPS + 64) * 1000 / 8 + (fps + 48000 / 1024) * 14
-    t = int((limit * 0.96 - 64 * 1024) / per_sec)
+    t = int((limit * SIZE_MARGIN - 64 * 1024) / per_sec)
     while t > 0 and size_plan(t, 16 / 9, 360, src_fps, limit) is None:
         t -= 1
     return t
@@ -1424,7 +1756,7 @@ class ExportJob:
         if regions is None and mode != "copy":  # вызов без регионов: только главная дорожка
             regions = regions_from_segs(segs)
         self.regions = regions  # с перекодированием всё собирается по регионам; segs — для «без перекодирования»
-        self.durs = [r.dur for r in regions] if regions else [s["out"] - s["in"] for s in segs]
+        self.durs = [r.dur for r in regions] if regions else [clen(s) for s in segs]
         self.total = max(sum(self.durs), 0.001)
         self.progress = 0.0
         self.state = "running"
@@ -1510,13 +1842,13 @@ class ExportJob:
             prev = n
         return plan
 
-    def _region_cmd(self, rg, src_of, nframes, sdur, venc, aenc, out_args, out_path):
+    def _region_cmd(self, rg, local_of, nframes, sdur, venc, aenc, out_args, out_path):
         # Видео ложится на чёрный фон нужной длины: если кадры файла кончились раньше (звук длиннее
         # видео), кусок досчитывается чёрным. Текст пишется в workdir, ffmpeg запускается в нём (cwd).
         inp = Inputs(self.fps, exact=True)
-        gv = region_video_graph(rg, src_of, self.w, self.h, self.fps, nframes, sdur, inp, self.workdir, False,
+        gv = region_video_graph(rg, local_of, self.w, self.h, self.fps, nframes, sdur, inp, self.workdir, False,
                                 "yuv420p")
-        ga = region_audio_graph(rg, src_of, sdur, inp)
+        ga = region_audio_graph(rg, local_of, sdur, inp)
         return self._base() + inp.args + ["-filter_complex", gv + ";" + ga, "-map", "[v]", "-map", "[a]"] \
             + venc + aenc + out_args + [out_path]
 
@@ -1536,6 +1868,76 @@ class ExportJob:
     def _mov_flags(self):
         return ["-movflags", "+faststart"] if os.path.splitext(self.out)[1].lower() in (".mp4", ".mov", ".m4v") else []
 
+    def _prepare_audio(self, workdir):
+        """Звук с изменённой скоростью собирается заранее, целиком, в файл без сжатия: atempo, начатый заново
+        на стыке кусков, щёлкает, а куски, прочитанные из готового файла, стыкуются бит в бит."""
+        snds = {}
+        for rg in self.regions or []:
+            for x in rg.sounds:
+                if abs(x.speed - 1) > 1e-9:
+                    snds.setdefault(x.uid, []).append(x)
+        if not snds:
+            return
+        lens = {uid: (xs[0].cout - xs[0].cin) / xs[0].speed for uid, xs in snds.items()}
+        total, done = max(sum(lens.values()), 1e-3), 0.0
+        self.prog_span = (0.0, 0.04)
+        try:
+            for n, (uid, xs) in enumerate(snds.items(), 1):
+                self.stage = f"Подготовка звука {n} из {len(snds)}"
+                path = os.path.join(workdir, f"snd{n:03d}.raw")
+                self._audio_proxy(xs[0], path, done / total, (done + lens[uid]) / total, lens[uid], workdir)
+                for x in xs:
+                    x.proxy = path
+                done += lens[uid]
+        finally:
+            self.prog_span = (0.0, 1.0)
+
+    def _audio_proxy(self, x, path, p0, p1, span, workdir):
+        """Звук клипа x от его начала до конца (секунды таймлайна) -> path (s16le, 48 кГц, стерео), ровно
+        span секунд. atempo получает ATEMPO_EXTRA секунд файла сверх клипа (настоящий звук за краем клипа,
+        иначе тишину): последние доли секунды он не выдаёт, и без запаса конец клипа звучал бы тишиной."""
+        m, R = x.m, AUDIO_RATE
+        n_out = int(round(span * R))
+        tempo = atempo_chain(x.speed) + f"atrim=end_sample={n_out}"
+
+        def cmd(lo, hi, tail, out):
+            pre = min(lo, 0.1)  # после -ss декодер разогревается: читаем чуть раньше и отрезаем
+            ss, skip = seek_plan(m, lo - pre, exact=True)
+            head = skip + pre
+            # apad: файл с готовым звуком всегда полной длины, даже если звук в файле кончается раньше
+            g = (f"[0:{m['aindex']}]aresample=48000:first_pts=0:min_comp=0.00001,atrim=start={head:.6f},"
+                 f"asetpts=PTS-STARTPTS,aformat=sample_fmts=s16:sample_rates=48000:channel_layouts=stereo,"
+                 f"apad,{tail}[a]")
+            return self._base() + ["-ss", ss, "-t", f"{head + hi - lo + 0.2:.6f}", "-i", m["path"],
+                                   "-filter_complex", g, "-map", "[a]", "-f", "s16le", out]
+
+        if not x.rev:
+            ext = x.cout - x.cin + ATEMPO_EXTRA
+            self._ffmpeg(cmd(x.cin, x.cin + ext, f"atrim=duration={ext:.6f},{tempo}", path), p0, p1, span, cwd=workdir)
+            return
+        # «Назад»: куски по AUDIO_REV_CHUNK секунд с конца к началу (areverse держит в памяти весь кусок),
+        # у каждого ровно его число сэмплов, последний — запас для atempo из файла перед началом клипа;
+        # затем один проход atempo по их склейке
+        names, top, bottom = [], int(round(x.cout * R)), int(round(x.cin * R))
+        floor = int(round(max(0.0, x.cin - ATEMPO_EXTRA) * R))
+        try:
+            while top > floor:
+                lo = max(bottom if top > bottom else floor, top - int(AUDIO_REV_CHUNK * R))
+                name = f"r{len(names):03d}.raw"
+                names.append(name)
+                self._ffmpeg(cmd(lo / R, top / R, f"atrim=end_sample={top - lo},areverse", name), p0, p0,
+                             (top - lo) / R, cwd=workdir)
+                top = lo
+            self._ffmpeg(self._base() + ["-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "concat:" + "|".join(names),
+                                         "-af", f"apad=pad_dur={ATEMPO_EXTRA},{tempo}", "-f", "s16le", path],
+                         p0, p1, span, cwd=workdir)
+        finally:
+            for name in names:
+                try:
+                    os.remove(os.path.join(workdir, name))
+                except OSError:
+                    pass
+
     def _reencode(self, workdir, out=None, intermediate=False):
         out = out or self.tmp_out
         crf, preset, abr = QUALITY.get(self.quality, QUALITY["standard"])
@@ -1550,8 +1952,8 @@ class ExportJob:
         # предыдущий кусок: время считается по целым кадрам, уже записанным до этого куска.
         first = {}
 
-        def source(q0):
-            return lambda x: x.cin + max(0.0, q0 - first.setdefault(x.uid, q0))
+        def source(q0):  # -> секунды таймлайна от начала клипа до начала куска
+            return lambda x: max(0.0, q0 - first.setdefault(x.uid, q0))
 
         if len(self.regions) == 1:
             self.stage = "Кодирование"
@@ -1608,16 +2010,24 @@ class ExportJob:
         for attempt in range(3):
             self.stage = "Сжатие" if attempt == 0 else f"Сжатие: уменьшаем, чтобы уложиться в {limit_mb} МБ"
             self.prog_span = (0.55, 0.92) if attempt == 0 else (0.92, 0.99)
+            mono = ["-ac", "1"] if t.get("mono") else []
             self._ffmpeg(self._base() + enc + ["-map", "0:a:0", "-b:v", f"{vk}k", "-pass", "2", "-c:a", "aac",
-                                               "-b:a", f"{t['ak']}k"] + self._mov_flags() + [self.tmp_out],
+                                               "-b:a", f"{t['ak']}k"] + mono + self._mov_flags() + [self.tmp_out],
                          0.0, 1.0, dur, cwd=workdir)
             size = os.path.getsize(self.tmp_out)
             log.info("export: сжатие %d кбит/с -> %.2f МБ (лимит %.2f МБ)", vk, size / 1e6, t["bytes"] / 1e6)
             if size <= t["bytes"] * 0.985:
                 return
-            vk = int(vk * t["bytes"] * 0.95 / size)
-            if vk < MIN_VIDEO_KBPS // 2:
+            new_vk = int(vk * t["bytes"] * 0.95 / size)
+            if t.get("force"):  # «всё равно сжать»: уменьшаем до нижнего предела, дальше — какой получится
+                new_vk = max(new_vk, FORCE_MIN_VIDEO_KBPS)
+                if new_vk >= vk:
+                    return
+            elif new_vk < MIN_VIDEO_KBPS // 2:
                 break
+            vk = new_vk
+        if t.get("force"):
+            return
         raise RuntimeError(f"Не получилось уложиться в {limit_mb} МБ — попробуйте укоротить видео.")
 
     def _packets(self, path, sel, interval=None):
@@ -1776,10 +2186,12 @@ class ExportJob:
         try:
             if self.mode == "copy":
                 self._copy(workdir)
-            elif self.target:
-                self._target(workdir)
             else:
-                self._reencode(workdir)
+                self._prepare_audio(workdir)
+                if self.target:
+                    self._target(workdir)
+                else:
+                    self._reencode(workdir)
             self._check_output()
             if self.cancelled:
                 raise ExportCancelled()
@@ -2305,7 +2717,10 @@ class Props:
         # сборщиком мусора в любом потоке, а её __del__ обращается к Tcl («main thread is not in main loop»).
         self._font_var = tk.StringVar(self.frame)
         self._outline_var = tk.BooleanVar(self.frame)
+        self._rev_var = tk.BooleanVar(self.frame)
         self.pressed = False  # кнопка мыши зажата на ползунке
+        self._anim = None     # «Движение» показанного клипа: виджеты, которые следуют за курсором (on_playhead)
+        self._applying = False  # ползунок как раз применяет новое значение
 
     def _on_resize(self, e):
         self.canvas.itemconfigure(self._win, width=e.width)
@@ -2367,6 +2782,7 @@ class Props:
         if f:
             f()
         self._text_box = None
+        self._anim = None
         for w in self.body.winfo_children():
             w.destroy()
 
@@ -2431,9 +2847,11 @@ class Props:
         self._bind_wheel(self.body)
         self.canvas.yview_moveto(top)
 
-    def _slider(self, label, lo, hi, value, on_set, fmt=lambda v: f"{v}%", visual=False):
+    def _slider(self, label, lo, hi, value, on_set, fmt=lambda v: f"{v}%", visual=False, rebuild=False):
         """Ползунок с подписью. on_set(v) меняет выбранное (найденное заново по uid) и возвращает False,
-        если менять нечего. Одно перетаскивание — один шаг в истории. visual — меняется кадр."""
+        если менять нечего или нельзя (ползунок тогда возвращается). Одно перетаскивание — один шаг
+        в истории. visual — меняется кадр (воспроизведение при этом ставится на паузу); rebuild — после
+        перетаскивания панель пересобирается (меняются и другие строки). -> {"scale", "show", "enable"}."""
         self._section(label)
         row = tk.Frame(self.body, bg=C["panel"])
         row.pack(fill="x")
@@ -2445,20 +2863,44 @@ class Props:
         self._building = False
         state = {"value": value}  # значение, которое сейчас показывает ползунок
 
+        def show(v):  # показать значение, ничего не меняя (отложенный command ползунка увидит, что менять нечего)
+            state["value"] = v
+            self._building = True
+            try:
+                scale.set(v)
+            except tk.TclError:
+                pass
+            finally:
+                self._building = False
+            val_lbl.configure(text=fmt(v))
+
+        def enable(on):
+            scale.configure(state="normal" if on else "disabled")
+
         def apply(v):
             if v == state["value"]:
                 return
-            snap = self._snap if self._snap is not None else self.app.begin_transient()
-            if not on_set(v):
-                return
-            self._snap = snap
-            state["value"] = v
+            # пока правка применяется, on_playhead (его вызывают пауза и смена скорости) не трогает значения
+            # ползунков: иначе отложенный command ползунка вернул бы старое значение
+            self._applying = True
+            try:
+                if visual:  # курсор стоит на месте всё перетаскивание: кадр и правка относятся к одному моменту
+                    self.app.pause()
+                snap = self._snap if self._snap is not None else self.app.begin_transient()
+                if not on_set(v):
+                    show(state["value"])
+                    return
+                self._snap = snap
+                state["value"] = v
+            finally:
+                self._applying = False
             val_lbl.configure(text=fmt(v))
             self._resync()
             self.app.timeline.redraw()
             if visual:
                 self.app.show_still()
                 self.app._draw_pv_selection()
+                self.on_playhead()  # ◆ «Обновить…» и число кадров, если правка создала ключевой кадр
 
         def live(v):
             if not self._building:
@@ -2479,6 +2921,8 @@ class Props:
                 apply(v)
             if self._snap is not None:
                 snap, self._snap = self._snap, None
+                if rebuild:
+                    self._sig = None
                 self.app.root.after_idle(lambda: self.app.commit_transient(snap))
 
         scale.configure(command=live)
@@ -2487,6 +2931,36 @@ class Props:
             scale.bind(f"<ButtonRelease-{b}>", commit, add="+")
         scale.bind("<KeyRelease>", commit)
         scale.pack(side="left", fill="x", expand=True)
+        return {"scale": scale, "show": show, "enable": enable}
+
+    def _speed_controls(self, obj, has_video):
+        """«Скорость» и «Назад» для клипа главной дорожки, видео поверх или звука."""
+        uid = obj["uid"]
+        cur_s = speed_of(obj)
+        idx = min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - cur_s))
+
+        def set_speed(i):
+            cur = self.app.find(uid)
+            return cur is not None and self.app.set_speed(cur, SPEEDS[i])
+
+        self._slider("Скорость", 0, len(SPEEDS) - 1, idx, set_speed, fmt=lambda i: speed_label(SPEEDS[i]),
+                     visual=True, rebuild=True)
+        rev = self._rev_var
+        rev.set(is_rev(obj))
+
+        def toggle():
+            cur = self.app.find(uid)
+            if cur is None or is_rev(cur) == bool(rev.get()):
+                return
+            self.app.checkpoint()
+            cur["rev"] = bool(rev.get())
+            self.app.after_edit()
+
+        tk.Checkbutton(self.body, text="Назад", variable=rev, font=F["ui"], bg=C["panel"], fg=C["text"],
+                       selectcolor=C["panel3"], activebackground=C["panel"], activeforeground=C["text"],
+                       highlightthickness=0, bd=0, cursor="hand2", command=toggle).pack(anchor="w", pady=(px(10), 0))
+        tk.Label(self.body, text="Видео и звук задом наперёд" if has_video else "Звук задом наперёд",
+                 font=F["tiny"], bg=C["panel"], fg=C["faint"]).pack(anchor="w")
 
     def _volume_controls(self, objs):
         uids = [o["uid"] for o in objs]
@@ -2501,6 +2975,77 @@ class Props:
         muted = all(o["muted"] for o in objs)
         FlatButton(self.body, "Включить звук" if muted else "Выключить звук", icon="volume" if muted else "mute",
                    command=self.app.toggle_mute, tip="M").pack(fill="x", pady=(px(8), 0))
+
+    def _size_now(self, it):
+        """«Размер» клипа в момент под курсором (с ключевыми кадрами — по ним), %."""
+        key = ANIM_KEYS[it["kind"]][2]
+        return int(round(kf_at(it, self.app._pv_t() - it["start"])[key] * 100))
+
+    def _set_size(self, cur, v):
+        """Новый размер (доля): с ключевыми кадрами — в кадр под курсором (если его нет, он появляется)."""
+        key = ANIM_KEYS[cur["kind"]][2]
+        if not cur.get("kf"):
+            cur[key] = v
+            return True
+        u = self.app._pv_t() - cur["start"]
+        if not kf_on(cur, u):
+            return False
+        kf_set(cur, u, **{key: v})
+        return True
+
+    def _motion_controls(self, it, size, full=None):
+        """«Движение»: ◆ запоминает положение и размер клипа в этот момент, ✕ убирает такой кадр.
+        size — ползунок «Размер», full — кнопка «Во весь кадр»: их состояние тоже следует за курсором."""
+        self._section("Движение")
+        row = tk.Frame(self.body, bg=C["panel"])
+        row.pack(fill="x")
+        rm = FlatButton(row, "✕", kind="danger", tip="Убрать этот ключевой кадр", command=self.app.remove_keyframe,
+                        padx=7)
+        rm.pack(side="right", padx=(px(4), 0))
+        add = FlatButton(row, "◆  Ключевой кадр", command=self.app.add_keyframe,
+                         tip="Запомнить положение и размер в этот момент (K)", padx=6)
+        add.pack(side="left", fill="x", expand=True)
+        cap = tk.Label(self.body, text="", font=F["tiny"], bg=C["panel"], fg=C["faint"], wraplength=px(210),
+                       justify="left")
+        cap.pack(anchor="w", pady=(px(4), 0))
+        self._anim = {"uid": it["uid"], "add": add, "rm": rm, "cap": cap, "size": size, "full": full, "state": None}
+        self.on_playhead()
+
+    def on_playhead(self):
+        """Курсор сдвинулся (и при воспроизведении): ◆ / ✕, подпись и «Размер» — для этого момента.
+        Виджеты меняются, только когда что-то из этого стало другим."""
+        an = self._anim
+        if an is None:
+            return
+        it = self.app.find(an["uid"])
+        if it is None or it.get("kind") not in ANIM_KEYS:
+            return
+        u = self.app._pv_t() - it["start"]
+        kf = it.get("kf") or []
+        inside = kf_on(it, u)
+        i = kf_find(it, u) if inside and kf else None
+        # во время воспроизведения и пока ползунок тянут или он применяет значение, значение «Размера» не трогаем
+        val = None if self.app.player.playing or self.pressed or self._applying else self._size_now(it)
+        st = (inside, i, kf_inside(it), bool(kf), val)
+        if st == an["state"]:
+            return
+        an["state"] = st
+        n = st[2]
+        try:
+            an["add"].set_text("◆  Обновить ключевой кадр" if i is not None else "◆  Ключевой кадр")
+            an["add"].set_enabled(inside)
+            an["rm"].set_enabled(i is not None)
+            resize = inside or not kf  # с ключевыми кадрами размер меняется только в момент на клипе
+            an["size"]["enable"](resize)
+            if an["full"] is not None:
+                an["full"].set_enabled(resize)
+            if val is not None:
+                an["size"]["show"](val)
+            an["cap"].configure(text="Поставьте курсор на этот клип" if not inside else
+                                "Нажмите ◆, перейдите к другому моменту и сдвиньте клип — он поедет" if not kf else
+                                f"Ключевых кадров: {n}" if n else "Клип движется: ключевые кадры за его краями")
+        except tk.TclError:  # панель уже пересобрана
+            self._anim = None
 
     def _file_label(self, m):
         tk.Label(self.body, text=m.get("name", "?"), font=F["small"], bg=C["panel"], fg=C["dim"],
@@ -2599,12 +3144,9 @@ class Props:
 
         def set_size(v):
             cur = self.app.find(uid)
-            if cur is None:
-                return False
-            cur["size"] = v / 100.0
-            return True
+            return cur is not None and self._set_size(cur, v / 100.0)
 
-        self._slider("Размер", 2, 40, int(round(it["size"] * 100)), set_size, visual=True)
+        size = self._slider("Размер", 2, 40, self._size_now(it), set_size, visual=True)
 
         self._section("Цвет")
         row = tk.Frame(self.body, bg=C["panel"])
@@ -2622,6 +3164,7 @@ class Props:
                             highlightthickness=0, bd=0, cursor="hand2",
                             command=lambda: set_prop("outline", bool(outline.get())))
         cb.pack(anchor="w", pady=(px(12), 0))
+        self._motion_controls(it, size)
         self._item_times(it)
         self._actions()
 
@@ -2633,12 +3176,9 @@ class Props:
 
         def set_w(v):
             cur = self.app.find(uid)
-            if cur is None:
-                return False
-            cur["w"] = v / 100.0
-            return True
+            return cur is not None and self._set_size(cur, v / 100.0)
 
-        self._slider("Размер", 5, 200, int(round(it["w"] * 100)), set_w, visual=True)
+        size = self._slider("Размер", 5, 200, self._size_now(it), set_w, visual=True)
 
         def full():
             cur = self.app.find(uid)
@@ -2646,15 +3186,30 @@ class Props:
             if not mm:
                 return
             w = self.app.fit_w(mm)
+            if cur.get("kf"):  # движется: во весь кадр — в этот момент (ключевой кадр под курсором)
+                self.app.pause()
+                u = self.app._pv_t() - cur["start"]
+                if not kf_on(cur, u):
+                    return
+                self.flush_pending()
+                snap = self.app.begin_transient()
+                kf_set(cur, u, w=w, x=0.5, y=0.5)
+                self.app.push_undo(snap)
+                self.app.after_edit()
+                return
             if abs(cur["w"] - w) < 1e-9 and cur["x"] == 0.5 and cur["y"] == 0.5:
                 return
             self.app.checkpoint()
             cur.update(w=w, x=0.5, y=0.5)
             self.app.after_edit()
 
-        FlatButton(self.body, "Во весь кадр", icon="fit", command=full).pack(fill="x", pady=(px(8), 0))
+        full_btn = FlatButton(self.body, "Во весь кадр", icon="fit", command=full)
+        full_btn.pack(fill="x", pady=(px(8), 0))
         tk.Label(self.body, text="Перетащите на просмотре, чтобы сдвинуть", font=F["tiny"], bg=C["panel"],
                  fg=C["faint"], wraplength=px(210), justify="left").pack(anchor="w", pady=(px(4), 0))
+        self._motion_controls(it, size, full_btn)
+        if it["kind"] == "video":
+            self._speed_controls(it, True)
         if it["kind"] == "video" and m.get("hasAudio"):
             self._volume_controls([it])
         self._item_times(it)
@@ -2663,6 +3218,7 @@ class Props:
     def _audio_view(self, it):
         self._title("Звук")
         self._file_label(self.app.media.get(it.get("mid"), {}))
+        self._speed_controls(it, False)
         self._volume_controls([it])
         self._item_times(it)
         self._actions()
@@ -2679,7 +3235,8 @@ class Props:
                  wraplength=px(225), justify="left").pack(anchor="w", pady=(px(2), px(8)))
         self._kv("Начало в файле", fmt_time(c["in"]))
         self._kv("Конец в файле", fmt_time(c["out"]))
-        self._kv("Длительность", fmt_time(c["out"] - c["in"]))
+        self._kv("Длительность", fmt_time(clen(c)))
+        self._speed_controls(c, bool(m.get("hasVideo")))
         self._volume_controls(sel)
         self._section("Действия")
         FlatButton(self.body, "Разрезать в позиции курсора", icon="cut", command=self.app.split,
@@ -2700,7 +3257,7 @@ class Props:
 
     def _multi_view(self, sel):
         self._title(f"Выбрано клипов: {len(sel)}")
-        self._kv("Общая длительность", fmt_time(sum(c["out"] - c["in"] for c in sel)))
+        self._kv("Общая длительность", fmt_time(sum(clen(c) for c in sel)))
         self._volume_controls(sel)
         self._section("Действия")
         FlatButton(self.body, "Дублировать", icon="copy", command=self.app.duplicate).pack(fill="x", pady=px(2))
@@ -2717,8 +3274,10 @@ class Props:
         self._section("Горячие клавиши")
         keys = [
             ("Пробел", "пуск / пауза"), ("S", "разрезать"), ("Q", "обрезать слева до курсора"),
-            ("W", "обрезать справа от курсора"), ("Delete", "удалить выбранное"), ("Ctrl+D", "дублировать"),
-            ("M", "звук клипа вкл/выкл"), ("T", "добавить текст"), ("← →", "на кадр (Shift — на 1 с)"),
+            ("W", "обрезать справа от курсора"), ("Delete", "удалить выбранное (в медиатеке — убрать файл)"),
+            ("Ctrl+D", "дублировать"),
+            ("M", "звук клипа вкл/выкл"), ("T", "добавить текст"), ("K", "ключевой кадр (движение)"),
+            ("← →", "на кадр (Shift — на 1 с)"),
             ("Home / End", "в начало / конец"), ("Ctrl+Z / Y", "отменить / повторить"),
             ("Ctrl+колесо", "масштаб таймлайна"),
             ("Ctrl+E", "экспорт"),
@@ -3102,7 +3661,7 @@ class Timeline:
             tx = x0 + j * tw
             if tx >= x1:
                 break
-            tc = clip["in"] + (j * tw + tw / 2) / self.pps
+            tc = src_at(clip, (j * tw + tw / 2) / self.pps)  # «Назад» — кадры в обратном порядке
             k = int(clamp(tc / max(m["duration"], 1e-3) * n, 0, n - 1))
             self.canvas.create_image(tx, y0 + 1, image=thumbs[k], anchor="nw")
 
@@ -3121,9 +3680,9 @@ class Timeline:
         top, bottom = [], []
         n = len(peaks)
         for x in range(a, b + 1, step):
-            ta = clip["in"] + (x - x0) / self.pps
-            ia = int(ta * PEAKS_PER_SEC)
-            ib = max(ia + 1, int((ta + step / self.pps) * PEAKS_PER_SEC))
+            lo, hi = src_span(clip, (x - x0) / self.pps, (x + step - x0) / self.pps)
+            ia = int(lo * PEAKS_PER_SEC)
+            ib = max(ia + 1, int(hi * PEAKS_PER_SEC))
             v = max(peaks[ia:ib]) if 0 <= ia < n else 0
             hgt = max(0.5, v / 255.0 * amp * gain)
             top += [x, mid - hgt]
@@ -3145,7 +3704,7 @@ class Timeline:
         wbox = x1 - x0
         if wbox > px(46):
             name = m["name"] if m else "файл не найден"
-            label = ellipsize(f"{name}  {fmt_short(clip['out'] - clip['in'])}", F["tiny"], wbox - px(22))
+            label = ellipsize(f"{name}  {fmt_short(clen(clip))}{speed_suffix(clip)}", F["tiny"], wbox - px(22))
             if label:
                 tx = max(x0, 0) + px(6) if x0 < 0 < x1 - px(60) else x0 + px(6)
                 tid = c.create_text(tx, y0 + px(4), text=label, anchor="nw", fill=C["text"], font=F["tiny"])
@@ -3184,9 +3743,9 @@ class Timeline:
             first = next((s.strip() for s in str(it.get("text") or "").split("\n") if s.strip()), "")
             label = "T  " + (first or "(пусто)")
         elif k == "audio":
-            label = f"{name}  {fmt_short(ilen(it))}"
+            label = f"{name}  {fmt_short(ilen(it))}{speed_suffix(it)}"
         else:
-            label = f"▣  {name}  {fmt_short(ilen(it))}"
+            label = f"▣  {name}  {fmt_short(ilen(it))}{speed_suffix(it)}"
         muted = k in ("video", "audio") and it.get("muted") and x1 - x0 > px(24)
         ym, tx = (y0 + y1) / 2, max(x0, 0) + px(8)
         # подпись не длиннее видимой части клипа — маска для дорожек не нужна
@@ -3200,8 +3759,32 @@ class Timeline:
         if muted:
             glyph, fnt = icon_spec("mute")
             c.create_text(min(x1, W) - px(9), ym, text=glyph, anchor="e", fill=C["danger"], font=fnt)
+        r = px(4)
+        for dx, dy, _t in self._kf_marks(it, x0, x1, y1):  # ромбики ключевых кадров внизу полосы
+            if -r <= dx <= W + r:
+                c.create_polygon(dx, dy - r, dx + r, dy, dx, dy + r, dx - r, dy, outline="#0e0e14", tags="kf",
+                                 fill="#ffffff" if sel else C["warn_text"])
         if sel and x1 - x0 > px(18):
             self._draw_handles(x0, x1, y0, y1)
+
+    def _kf_marks(self, it, x0, x1, y1):
+        """(x, y, t) ромбиков ключевых кадров клипа на полосе x0..x1: только кадры на самом клипе; кадр
+        у самого края остаётся внутри полосы. На узкой полосе ромбиков нет."""
+        kf = it.get("kf") if it.get("kind") in ANIM_KEYS else None
+        if not kf or x1 - x0 < px(12):
+            return []
+        n, dy = ilen(it), y1 - px(7)
+        return [(clamp(x0 + k["t"] * self.pps, x0 + px(5), x1 - px(5)), dy, k["t"]) for k in kf
+                if -KF_EPS <= k["t"] <= n + KF_EPS]
+
+    def _kf_hit(self, it, x, y):
+        """t ключевого кадра, в ромбик которого попала мышь (по обеим осям), или None."""
+        box = next((b for b in self.boxes if b[0] is it), None) if isinstance(it, dict) else None
+        if box is None:
+            return None
+        hits = [(abs(x - dx), t) for dx, dy, t in self._kf_marks(it, box[2], box[3], box[5])
+                if abs(x - dx) <= px(6) and abs(y - dy) <= px(6)]
+        return min(hits)[1] if hits else None
 
     def draw_playhead(self):
         c = self.canvas
@@ -3239,7 +3822,9 @@ class Timeline:
     def _hover(self, ev):
         if self.drag:
             return
-        kind = self._hit(ev.x, ev.y)[0]
+        kind, obj, _row = self._hit(ev.x, ev.y)
+        if kind in ("iedge-l", "iedge-r") and self._kf_hit(obj, ev.x, ev.y) is not None:
+            kind = "item"  # ромбик у края клипа — щелчок по нему, а не обрезка
         self.canvas.configure(cursor="sb_h_double_arrow" if kind.endswith(("edge-l", "edge-r"))
                               else "hand2" if kind in ("clip", "item") else "")
 
@@ -3248,6 +3833,10 @@ class Timeline:
         app = self.app
         kind, e, _row = self._hit(ev.x, ev.y)
         self._last_x, self._last_y = ev.x, ev.y
+        # ромбик ключевого кадра проверяется раньше краёв: щелчок по нему ставит курсор на этот кадр
+        kf_t = self._kf_hit(e, ev.x, ev.y) if kind in ("item", "iedge-l", "iedge-r") else None
+        if kf_t is not None:
+            kind = "item"
         if kind in ("ruler", "empty"):
             app.pause()
             if kind == "empty":
@@ -3262,14 +3851,15 @@ class Timeline:
                 app.select([clip["uid"]])
             self.drag = {"type": "trim", "side": kind[-1], "clip": clip, "index": e.index, "start": e.start,
                          "x0": ev.x, "in": clip["in"], "out": clip["out"], "dur": m["duration"],
-                         "fps": m.get("fps") or 30.0, "snap": app.begin_transient()}
+                         "fps": m.get("fps") or 30.0, "snap": app.begin_transient(),
+                         "speed": speed_of(clip), "rev": is_rev(clip), "len": clen(clip)}
         elif kind == "clip":
             self.drag = {"type": "clip", "entry": e, "x0": ev.x, "moved": False,
                          "add": bool(ev.state & 0x5)}
         elif kind == "item":  # клип свободной дорожки: тянется по времени и на другую дорожку
             self.drag = {"type": "item", "it": e, "x0": ev.x, "y0": ev.y, "start0": e["start"],
                          "target": e["track"], "moved": False, "add": bool(ev.state & 0x5), "snap": None,
-                         "cands": None}
+                         "cands": None, "kf_t": kf_t}
         elif kind in ("iedge-l", "iedge-r"):
             app.pause()
             it = e
@@ -3280,7 +3870,8 @@ class Timeline:
             self.drag = {"type": "itrim", "side": kind[-1], "it": it, "x0": ev.x, "start": it["start"],
                          "in": it["in"], "out": it["out"], "lo": lo, "hi": hi, "dur": m["duration"],
                          "fps": m.get("fps") or 30.0, "snap": app.begin_transient(),
-                         "cands": self._snap_cands(it)}
+                         "cands": self._snap_cands(it), "speed": speed_of(it), "rev": is_rev(it), "len": ilen(it),
+                         "kf0": clone(it.get("kf") or [])}
 
     def _motion(self, ev):
         self._last_x, self._last_y = ev.x, ev.y
@@ -3314,8 +3905,12 @@ class Timeline:
     def _scrub(self, x):
         app = self.app
         t = clamp(self.t_of(x), 0.0, app.total())
-        # прилипание к краям клипов; стыки главной дорожки проверяются последними и важнее
+        # прилипание к краям клипов и ключевым кадрам выбранных; стыки главной дорожки проверяются
+        # последними и важнее
         edges = [b for i in app.items for b in (i["start"], item_end(i))]
+        edges += [i["start"] + clamp(k["t"], 0.0, max(0.0, ilen(i) - 0.001)) for i in app.items
+                  if i["uid"] in app.selection and i["kind"] in ANIM_KEYS
+                  for k in i.get("kf") or [] if -KF_EPS <= k["t"] <= ilen(i) + KF_EPS]
         for b in edges + [b for e in app.layout() for b in (e.start, e.end)]:
             if abs(self.x_of(b) - x) <= px(6):
                 t = b
@@ -3382,53 +3977,78 @@ class Timeline:
         d, app = self.drag, self.app
         it = d["it"]
         still = it["kind"] in ("image", "text")  # у картинки и текста in = 0, out — длина
+        sp, rev = d["speed"], d["rev"]  # секунда таймлайна = sp секунд файла; «Назад» — начало клипа в out
         dt = (x - d["x0"]) / self.pps
-        end = d["start"] + d["out"] - d["in"]
+        end = d["start"] + d["len"]
+        last = 1.0 / max(1.0, d["fps"])
         if d["side"] == "l":
-            lo = max(d["lo"], 0.0, end - MAX_STILL if still else d["start"] - d["in"])
+            before = (d["dur"] - d["out"] if rev else d["in"]) / sp  # сколько файла есть перед началом клипа
+            lo = max(d["lo"], 0.0, end - MAX_STILL if still else d["start"] - before)
             ns = d["start"] + dt
             s = self._snap_near(ns, d["cands"])
             ns = max(lo, min(end - MIN_CLIP, s[1] if s else ns))
             if still:
                 it["out"] = end - ns
+            elif rev:
+                it["out"] = d["out"] - (ns - d["start"]) * sp
             else:
-                it["in"] = d["in"] + (ns - d["start"])
+                it["in"] = d["in"] + (ns - d["start"]) * sp
             it["start"] = ns
+            if d["kf0"]:  # ключевые кадры остаются на тех же местах таймлайна
+                it["kf"] = [dict(k, t=k["t"] - (ns - d["start"])) for k in d["kf0"]]
             if it["kind"] == "video":
-                app.peek(it["mid"], it["in"])
+                app.peek(it["mid"], max(it["in"], it["out"] - last) if rev else it["in"])
             self.trim_tip = (x, f"начало {fmt_time(ns)} · длительность {fmt_time(end - ns)}")
         else:
-            hi = min(d["hi"], d["start"] + (MAX_STILL if still else d["dur"] - d["in"]))
+            after = (d["in"] if rev else d["dur"] - d["out"]) / sp  # сколько файла есть после конца клипа
+            hi = min(d["hi"], d["start"] + MAX_STILL if still else end + after)
             ne = end + dt
             s = self._snap_near(ne, d["cands"])
             ne = min(hi, max(d["start"] + MIN_CLIP, s[1] if s else ne))
-            it["out"] = d["in"] + (ne - d["start"])
+            if still:
+                it["out"] = d["in"] + (ne - d["start"])
+            elif rev:
+                it["in"] = d["in"] - (ne - end) * sp
+            else:
+                it["out"] = d["out"] + (ne - end) * sp
             if it["kind"] == "video":
-                app.peek(it["mid"], max(it["in"], it["out"] - 1.0 / max(1.0, d["fps"])))
+                app.peek(it["mid"], it["in"] if rev else max(it["in"], it["out"] - last))
             self.trim_tip = (x, f"конец {fmt_time(ne)} · длительность {fmt_time(ne - d['start'])}")
         self.redraw_now()
 
     def _trim(self, x):
         d, app = self.drag, self.app
         clip = d["clip"]
+        sp, rev, L0 = d["speed"], d["rev"], d["len"]  # сдвиг края считается в секундах таймлайна
         dt = (x - d["x0"]) / self.pps
         ph = app.playhead
         snap_px = px(8)
+        last = 1.0 / max(1.0, d["fps"])
         if d["side"] == "l":
-            ni = clamp(d["in"] + dt, 0.0, d["out"] - MIN_CLIP)
-            if abs(d["start"] + (ni - d["in"]) - ph) * self.pps < snap_px:
-                ni = clamp(d["in"] + (ph - d["start"]), 0.0, d["out"] - MIN_CLIP)
-            clip["in"] = ni
-            self.gap = (d["index"], (ni - d["in"]) * self.pps)
-            app.peek(clip["mid"], ni)
-            self.trim_tip = (x, f"начало {fmt_time(ni)} · длительность {fmt_time(clip['out'] - ni)}")
+            lo, hi = -(d["dur"] - d["out"] if rev else d["in"]) / sp, L0 - MIN_CLIP
+            dl = clamp(dt, lo, hi)
+            if abs(d["start"] + dl - ph) * self.pps < snap_px:
+                dl = clamp(ph - d["start"], lo, hi)
+            if rev:
+                clip["out"] = d["out"] - dl * sp
+            else:
+                clip["in"] = d["in"] + dl * sp
+            self.gap = (d["index"], dl * self.pps)
+            edge = clip["out"] if rev else clip["in"]
+            app.peek(clip["mid"], max(clip["in"], clip["out"] - last) if rev else clip["in"])
+            self.trim_tip = (x, f"начало {fmt_time(edge)} · длительность {fmt_time(clen(clip))}")
         else:
-            no = clamp(d["out"] + dt, d["in"] + MIN_CLIP, d["dur"])
-            if abs(d["start"] + (no - d["in"]) - ph) * self.pps < snap_px:
-                no = clamp(d["in"] + (ph - d["start"]), d["in"] + MIN_CLIP, d["dur"])
-            clip["out"] = no
-            app.peek(clip["mid"], max(clip["in"], no - 1.0 / max(1.0, d["fps"])))
-            self.trim_tip = (x, f"конец {fmt_time(no)} · длительность {fmt_time(no - clip['in'])}")
+            lo, hi = -(L0 - MIN_CLIP), (d["in"] if rev else d["dur"] - d["out"]) / sp
+            dl = clamp(dt, lo, hi)
+            if abs(d["start"] + L0 + dl - ph) * self.pps < snap_px:
+                dl = clamp(ph - d["start"] - L0, lo, hi)
+            if rev:
+                clip["in"] = d["in"] - dl * sp
+            else:
+                clip["out"] = d["out"] + dl * sp
+            edge = clip["in"] if rev else clip["out"]
+            app.peek(clip["mid"], clip["in"] if rev else max(clip["in"], clip["out"] - last))
+            self.trim_tip = (x, f"конец {fmt_time(edge)} · длительность {fmt_time(clen(clip))}")
         self.redraw_now()
 
     def _release(self, _ev):
@@ -3458,6 +4078,9 @@ class Timeline:
                 app.toggle_select(it["uid"])
             else:
                 app.select([it["uid"]])
+                if d["kf_t"] is not None and any(i is it for i in app.items):
+                    # курсор — на ключевой кадр (кадр у самого конца — чуть раньше: там клип ещё виден)
+                    app.seek(it["start"] + clamp(d["kf_t"], 0.0, max(0.0, ilen(it) - 0.001)))
         elif d["type"] == "clip":
             uid = d["entry"].clip["uid"]
             if d["moved"]:
@@ -3528,6 +4151,12 @@ class Timeline:
                 app.select([item["uid"]])
                 app.props.focus_text()
 
+        def clear_kf():  # клип остаётся таким, каким он виден под курсором
+            if any(i is item for i in app.items) and item.get("kf"):
+                app.checkpoint()
+                kf_clear(item, app.playhead - item["start"])
+                app.after_edit()
+
         def build(menu):
             if item is not None and item["kind"] == "text":
                 menu.add_command(label="Изменить текст", command=edit_text)
@@ -3537,6 +4166,8 @@ class Timeline:
             if item is None or item["kind"] in ("video", "audio"):
                 menu.add_command(label="Включить звук" if all_muted else "Выключить звук", accelerator="M",
                                  command=app.toggle_mute)
+            if item is not None and item["kind"] in ANIM_KEYS and item.get("kf"):
+                menu.add_command(label="Убрать ключевые кадры", command=clear_kf)
             menu.add_separator()
             menu.add_command(label="Удалить", accelerator="Del", command=app.delete_selected)
         popup_menu(self.canvas, build, ev.x_root, ev.y_root)
@@ -3577,6 +4208,48 @@ class Timeline:
 
 
 # ------------------------------------------------------------- экспорт
+
+def ask_choice(parent, title, text, buttons, default=None):
+    """Окно с вопросом и своими кнопками. buttons: [(ключ, подпись, вид кнопки)] слева направо.
+    Возвращает ключ нажатой кнопки или None, если окно закрыли."""
+    result = [None]
+    prev_grab = parent.grab_current()
+    win = tk.Toplevel(parent)
+    win.withdraw()
+    win.title(title)
+    win.configure(bg=C["panel"])
+    win.resizable(False, False)
+    win.transient(parent)
+    tk.Label(win, text=text, font=F["ui"], bg=C["panel"], fg=C["text"], wraplength=px(440),
+             justify="left").pack(anchor="w", padx=px(22), pady=(px(18), 0))
+    row = tk.Frame(win, bg=C["panel"])
+    row.pack(fill="x", padx=px(22), pady=px(18))
+
+    def pick(key):
+        result[0] = key
+        win.destroy()
+
+    for key, label, kind in reversed(buttons):
+        FlatButton(row, label, command=lambda k=key: pick(k), kind=kind).pack(side="right", padx=(px(8), 0))
+    win.protocol("WM_DELETE_WINDOW", lambda: pick(None))
+    win.bind("<Escape>", lambda e: pick(None))
+    if default:
+        win.bind("<Return>", lambda e: pick(default))
+    win.update_idletasks()
+    x = parent.winfo_rootx() + (parent.winfo_width() - win.winfo_reqwidth()) // 2
+    y = parent.winfo_rooty() + (parent.winfo_height() - win.winfo_reqheight()) // 3
+    win.geometry(f"+{max(0, x)}+{max(0, y)}")
+    win.deiconify()
+    win.grab_set()
+    win.focus_set()
+    parent.wait_window(win)
+    try:
+        if prev_grab is not None and prev_grab.winfo_exists():
+            prev_grab.grab_set()  # модальность возвращается окну экспорта
+    except tk.TclError:
+        pass
+    return result[0]
+
 
 class ExportDialog:
     def __init__(self, app):
@@ -3704,6 +4377,8 @@ class ExportDialog:
     def _copy_possible(self):
         if self.app.items:
             return False, "есть наложения, текст или звук на других дорожках — нужно перекодирование"
+        if any(speed_of(c) != 1 or is_rev(c) for c in self.app.clips):
+            return False, "у клипов изменена скорость или включено «Назад» — нужно перекодирование"
         if not self.app.ffprobe:
             return False, "не найден ffprobe"
         ms = [self.app.media.get(c["mid"]) for c in self.app.clips]
@@ -3766,10 +4441,10 @@ class ExportDialog:
             return v
         return rate_arg(self.src["fps"] if self.src else 30.0)
 
-    def compress_plan(self):
+    def compress_plan(self, force=False):
         sw, sh = (self.src["width"], self.src["height"]) if self.src else (1280, 720)
         return size_plan(self.app.total(), self.app.project_aspect(), min(sw, sh),
-                         self.src["fps"] if self.src else 30.0, src_kbps=self._source_kbps())
+                         self.src["fps"] if self.src else 30.0, src_kbps=self._source_kbps(), force=force)
 
     def _source_kbps(self):
         """Самый большой битрейт среди файлов на таймлайне (по размеру файла), кбит/с; None — неизвестно."""
@@ -3778,8 +4453,8 @@ class ExportDialog:
             m = self.app.media.get(c["mid"])
             if not m or not m.get("hasVideo") or not m.get("duration"):
                 continue
-            try:
-                kbps = os.path.getsize(m["path"]) * 8 / 1000 / m["duration"]
+            try:  # клип на 2× показывает за секунду вдвое больше картинки
+                kbps = os.path.getsize(m["path"]) * 8 / 1000 / m["duration"] * speed_of(c)
             except OSError:
                 continue
             best = kbps if best is None else max(best, kbps)
@@ -3801,9 +4476,9 @@ class ExportDialog:
             self.compress_lbl.configure(text=f"«Сжать до {mb} МБ» — для Discord: {plan['w']}×{plan['h']} · "
                                              f"{fmt_fps(parse_rate(plan['fps']))} к/с, качество подбирается под размер.")
         else:
-            self.compress_lbl.configure(text=f"«Сжать до {mb} МБ» недоступно: в {mb} МБ помещается видео "
-                                             f"не длиннее {self._max_compress_text()}.")
-        self.compress_btn.set_enabled(plan is not None)
+            self.compress_lbl.configure(text=f"«Сжать до {mb} МБ»: видео длиннее {self._max_compress_text()} — "
+                                             f"в {mb} МБ оно поместится только в очень низком качестве.")
+        self.compress_btn.set_enabled(True)
 
     def start(self, compress=False):
         app = self.app
@@ -3815,9 +4490,16 @@ class ExportDialog:
         if compress:
             plan = self.compress_plan()
             if plan is None:
-                messagebox.showwarning("Экспорт", f"Видео слишком длинное: в {DISCORD_LIMIT // 1000000} МБ помещается "
-                                                  f"видео не длиннее {self._max_compress_text()}.", parent=self.win)
-                return
+                mb = DISCORD_LIMIT // 1000000
+                choice = ask_choice(
+                    self.win, f"Сжать до {mb} МБ",
+                    f"Видео длиннее {self._max_compress_text()}: в {mb} МБ оно нормально не помещается.\n\n"
+                    f"Можно сжать всё равно — картинка будет мелкой и мутной, а очень длинное видео "
+                    f"может всё-таки выйти больше {mb} МБ.",
+                    [("cancel", "Отмена", "normal"), ("go", "Похуй, гойда", "danger")], default="cancel")
+                if choice != "go":
+                    return
+                plan = self.compress_plan(force=True)
             base, ext = os.path.splitext(out)
             if ext.lower() in (".mov", ".m4v", ".mkv"):  # для Discord — только MP4: он показывает его прямо в чате
                 out = base + ".mp4"
@@ -3844,11 +4526,12 @@ class ExportDialog:
         if os.path.exists(out) and os.path.normcase(out) != self.confirmed_path:
             if not messagebox.askyesno("Экспорт", f"Файл уже существует:\n{out}\n\nЗаменить его?", parent=self.win):
                 return
-        segs = [{"m": app.media[c["mid"]], "in": c["in"], "out": c["out"], "volume": c["volume"], "muted": c["muted"]}
-                for c in app.clips if c["mid"] in app.media]
+        segs = [{"m": app.media[c["mid"]], "in": c["in"], "out": c["out"], "volume": c["volume"], "muted": c["muted"],
+                 "speed": speed_of(c), "rev": is_rev(c)} for c in app.clips if c["mid"] in app.media]
         if plan:
             mode, w, h, fps = "reencode", plan["w"], plan["h"], plan["fps"]
-            target = {"bytes": DISCORD_LIMIT, "vk": plan["vk"], "ak": plan["ak"]}
+            target = {"bytes": DISCORD_LIMIT, "vk": plan["vk"], "ak": plan["ak"], "force": plan.get("force", False),
+                      "mono": plan.get("mono", False)}
         else:
             mode = "copy" if self.copy_var.get() else "reencode"
             (w, h), fps, target = self.out_size(), self.out_fps(), None
@@ -3857,7 +4540,8 @@ class ExportDialog:
         if any(it["kind"] == "text" for it in app.items) and not (drawtext_ok(app.ffmpeg) and font_file("segoeuib")):
             app.toast("Текст не попадёт в видео: нужна более новая версия ffmpeg или шрифты Windows", 5000, True)
         # регионы строятся с настоящей частотой кадров задания (у сжатия она своя)
-        regions = None if mode == "copy" else app.build_regions(0.0, min_len=1.0 / (parse_rate(fps) or 30.0))
+        regions = None if mode == "copy" else app.build_regions(0.0, min_len=1.0 / (parse_rate(fps) or 30.0),
+                                                                job=(w, h, fps))
         self.job = ExportJob(app.ffmpeg, segs, out, mode, w, h, fps, self.q_var.get(),
                              ffprobe=app.ffprobe, target=target, regions=regions).start()
         self.form.pack_forget()
@@ -3894,6 +4578,8 @@ class ExportDialog:
                 size = f" · {j.out_bytes / 1e6:.1f} МБ".replace(".", ",")
             elif j.out_bytes:
                 size = f" · {max(1, round(j.out_bytes / 1000))} КБ"
+            if j.target and j.out_bytes > j.target["bytes"]:
+                size += f" — больше {j.target['bytes'] // 1000000} МБ"
             self.pct_lbl.configure(text=f"Заняло {fmt_short(elapsed)}{size}")
             self._set_prog_buttons([("Открыть папку", lambda: reveal_in_explorer(j.out), "normal"),
                                     ("Готово", self.close, "primary")])
@@ -4019,6 +4705,7 @@ class App:
         self.ffprobe = find_tool("ffprobe")
         self.media: dict[str, dict] = {}
         self.media_order: list[str] = []
+        self.removed_media: dict[str, int] = {}  # убранные из проекта файлы и их место в медиатеке — для «Отменить»
         self.clips: list[dict] = []   # главная дорожка: клипы встык, место — порядок в списке
         self.items: list[dict] = []   # остальные дорожки: track ≥ 1 поверх видео, ≤ −1 звук; только JSON-значения
         self.selection: set[str] = set()
@@ -4374,14 +5061,14 @@ class App:
     def layout(self):
         out, t = [], 0.0
         for i, c in enumerate(self.clips):
-            d = c["out"] - c["in"]
+            d = clen(c)
             out.append(Entry(c, i, t, t + d))
             t += d
         return out
 
     def main_total(self):
         """Конец главной дорожки."""
-        return sum(c["out"] - c["in"] for c in self.clips)
+        return sum(clen(c) for c in self.clips)
 
     def total(self):
         """Длина проекта: главная дорожка или самый поздний клип на других дорожках."""
@@ -4494,7 +5181,7 @@ class App:
         it["out"] = (STILL_DEFAULT if kind == "image" else TEXT_DEFAULT if kind == "text"
                      else (m["duration"] if m else MIN_CLIP))
         if kind in ("video", "audio"):
-            it.update(volume=1.0, muted=False)
+            it.update(volume=1.0, muted=False, speed=1.0, rev=False)
         if kind in ("video", "image", "text"):
             it.update(x=0.5, y=0.5)
         if kind in ("video", "image"):
@@ -4525,10 +5212,15 @@ class App:
     def split_item(self, it, t):
         """Режет клип свободной дорожки в момент t (без записи в историю); правая часть — на той же дорожке."""
         d = t - it["start"]
-        right = dict(it, uid=new_uid(), start=t)
+        right = dict(clone(it), uid=new_uid(), start=t)
+        if right.get("kf"):  # движение на обеих частях то же, что было: кадры правой — от её начала
+            right["kf"] = [dict(k, t=k["t"] - d) for k in right["kf"]]
         if it["kind"] in ("video", "audio"):
-            right["in"] = it["in"] + d
-            it["out"] = it["in"] + d
+            p = src_at(it, d)  # секунда файла в точке разреза
+            if is_rev(it):  # задом наперёд: левая часть — конец файла
+                it["in"] = right["out"] = p
+            else:
+                it["out"] = right["in"] = p
         else:  # у картинки и текста in всегда 0, out — длина
             right["out"] = ilen(it) - d
             it["out"] = d
@@ -4632,13 +5324,24 @@ class App:
         return m["width"] / m["height"] if m else 16 / 9
 
     def _snapshot(self):
-        return json.dumps({"clips": self.clips, "items": self.items, "ratio": self.ratio})
+        return json.dumps({"clips": self.clips, "items": self.items, "ratio": self.ratio,
+                           "removed": self.removed_media})
 
     def _restore(self, snap):
         data = json.loads(snap)
         self.clips = data["clips"]
         self.items = data.get("items", [])
         self.ratio = data["ratio"]
+        # файлы, убранные из проекта после этого снимка, возвращаются в медиатеку на свои места
+        removed = data.get("removed", {})
+        for mid, idx in sorted(self.removed_media.items(), key=lambda kv: kv[1]):
+            if mid not in removed and mid in self.media and mid not in self.media_order:
+                self.media_order.insert(min(idx, len(self.media_order)), mid)
+        for mid in removed:
+            if mid in self.media_order:
+                self.media_order.remove(mid)
+        self.removed_media = dict(removed)
+        self.library.render()
 
     def checkpoint(self):
         self.props.flush_pending()  # незавершённое изменение громкости — раньше новой правки
@@ -4681,6 +5384,8 @@ class App:
 
     def after_edit(self, structural=True):
         """Обновляет всё после изменения таймлайна."""
+        for it in self.items:  # ключевые кадры далеко за краями обрезанных клипов не нужны
+            kf_prune(it)
         self.normalize_tracks()
         self.playhead = clamp(self.playhead, 0.0, self.total())
         self.selection &= {c["uid"] for c in self.clips} | {i["uid"] for i in self.items}
@@ -4732,7 +5437,7 @@ class App:
             m = self.media.get(mid)
             if m and not m.get("image"):
                 new.append({"uid": new_uid(), "mid": mid, "in": 0.0, "out": m["duration"], "volume": 1.0,
-                            "muted": False})
+                            "muted": False, "speed": 1.0, "rev": False})
         if not new:
             return []
         was_empty = not self.clips
@@ -4790,11 +5495,13 @@ class App:
             return
         self.checkpoint()
         clip = e.clip
-        cut = clip["in"] + (t - e.start)
-        right = dict(clip)
+        cut = src_at(clip, t - e.start)  # секунда файла в точке разреза
+        right = clone(clip)
         right["uid"] = new_uid()
-        right["in"] = cut
-        clip["out"] = cut
+        if is_rev(clip):  # задом наперёд: левая часть — конец файла
+            clip["in"] = right["out"] = cut
+        else:
+            clip["out"] = right["in"] = cut
         self.clips.insert(e.index + 1, right)
         self.after_edit()
 
@@ -4807,9 +5514,11 @@ class App:
             for it in its:
                 d = t - it["start"]
                 if it["kind"] in ("video", "audio"):
-                    it["in"] += d
+                    it["out" if is_rev(it) else "in"] = src_at(it, d)
                 else:
                     it["out"] -= d
+                if it.get("kf"):  # ключевые кадры остаются на тех же местах таймлайна
+                    it["kf"] = [dict(k, t=k["t"] - d) for k in it["kf"]]
                 it["start"] = t
             self.after_edit()
             return
@@ -4818,7 +5527,7 @@ class App:
             self.toast("Поставьте курсор внутрь клипа")
             return
         self.checkpoint()
-        e.clip["in"] += self.playhead - e.start
+        e.clip["out" if is_rev(e.clip) else "in"] = src_at(e.clip, self.playhead - e.start)
         self.playhead = e.start
         self.after_edit()
 
@@ -4829,7 +5538,10 @@ class App:
         if its:
             self.checkpoint()
             for it in its:
-                it["out"] = it["in"] + (t - it["start"])
+                if it["kind"] in ("video", "audio"):
+                    it["in" if is_rev(it) else "out"] = src_at(it, t - it["start"])
+                else:
+                    it["out"] = it["in"] + (t - it["start"])
             self.after_edit()
             return
         e = self._inside_entry(self.playhead)
@@ -4837,7 +5549,7 @@ class App:
             self.toast("Поставьте курсор внутрь клипа")
             return
         self.checkpoint()
-        e.clip["out"] = e.clip["in"] + (self.playhead - e.start)
+        e.clip["in" if is_rev(e.clip) else "out"] = src_at(e.clip, self.playhead - e.start)
         self.after_edit()
 
     def delete_selected(self):
@@ -4861,7 +5573,7 @@ class App:
         for c in self.clips:
             out.append(c)
             if c["uid"] in self.selection:
-                cp = dict(c)
+                cp = clone(c)
                 cp["uid"] = new_uid()
                 out.append(cp)
                 copies.append(cp["uid"])
@@ -4874,7 +5586,7 @@ class App:
             if k is None:
                 self.toast(LANES_FULL, 3500, True)
                 continue
-            cp = dict(it, uid=new_uid(), start=a, track=k)
+            cp = dict(clone(it), uid=new_uid(), start=a, track=k)
             self.items.append(cp)
             copies.append(cp["uid"])
         if not copies:  # все копии упёрлись в предел дорожек: ничего не изменилось
@@ -4898,6 +5610,75 @@ class App:
             c["muted"] = state
         self.after_edit()
 
+    def _anim_item(self):
+        """Единственный выбранный клип, который двигают ключевые кадры (картинка, видео поверх, текст), или None."""
+        sel = self.selected()
+        if len(sel) != 1 or sel[0].get("kind") not in ANIM_KEYS:
+            self.toast("Выберите картинку, видео поверх или текст")
+            return None
+        return sel[0]
+
+    def add_keyframe(self):
+        """◆ (K): запоминает положение и размер клипа в момент под курсором. Кадр там уже есть — он остаётся
+        (после перетаскивания на просмотре в нём уже то, что видно), шаг в истории — только если что-то изменилось."""
+        it = self._anim_item()
+        if it is None:
+            return
+        self.pause()  # точное время воспроизведения; дальше клип всё равно двигают на паузе
+        u = self._pv_t() - it["start"]
+        if not kf_on(it, u):
+            self.toast("Поставьте курсор на этот клип")
+            return
+        self.props.flush_pending()
+        snap = self.begin_transient()
+        kf_set(it, u)
+        self.push_undo(snap)
+        self.after_edit()
+        self.toast("Ключевой кадр закреплён")
+
+    def remove_keyframe(self):
+        """✕: убирает ключевой кадр под курсором."""
+        it = self._anim_item()
+        if it is None:
+            return
+        self.pause()
+        u = self._pv_t() - it["start"]
+        i = kf_find(it, u) if kf_on(it, u) else None
+        if i is None:
+            self.toast("Поставьте курсор на ключевой кадр")
+            return
+        self.checkpoint()
+        kf_remove(it, i)
+        self.after_edit()
+
+    def set_speed(self, obj, s):
+        """Скорость клипа (ползунок «Скорость», без записи в историю): in/out не меняются, меняется длина.
+        Главная дорожка сдвигается сама; клип другой дорожки, наехавший на соседа, уходит на свободную.
+        Курсор внутри клипа остаётся на том же кадре файла. False — нельзя (с подсказкой)."""
+        old = speed_of(obj)
+        if abs(s - old) < 1e-9:
+            return False
+        n = (obj["out"] - obj["in"]) / s
+        if n < MIN_CLIP:
+            self.toast("Клип станет короче 0,1 с")
+            return False
+        if "kind" in obj:
+            start = obj["start"]
+            k = self.place_track(group(obj), start, start + n, target=obj["track"], exclude=obj)
+            if k is None:
+                self.toast(LANES_FULL, 3500, True)
+                return False
+            obj["track"] = k
+        else:
+            start = next((e.start for e in self.layout() if e.clip is obj), 0.0)
+        if start <= self.playhead < start + clen(obj):
+            self.playhead = start + (self.playhead - start) * old / s
+        obj["speed"] = s
+        for k in obj.get("kf") or []:  # движение остаётся привязанным к тем же кадрам видео
+            k["t"] *= old / s
+        self._update_timecode()
+        return True
+
     def move_clip(self, uid, to):
         src = next((i for i, c in enumerate(self.clips) if c["uid"] == uid), None)
         if src is None:
@@ -4911,20 +5692,28 @@ class App:
         self.after_edit()
         return True
 
-    def remove_media(self, mid):
-        used = any(c["mid"] == mid for c in self.clips) or any(i.get("mid") == mid for i in self.items)
-        if used and not messagebox.askyesno(APP, "Файл используется на таймлайне.\nУбрать его вместе с клипами?",
-                                            parent=self.root):
+    def remove_media(self, mid, ask=True):
+        """Убирает файл из проекта вместе с его клипами; «Отменить» возвращает всё. ask=False — без вопроса
+        (клавиша Delete в медиатеке)."""
+        if mid not in self.media_order:
             return
-        if mid in self.media_order:
-            self.media_order.remove(mid)  # сам файл остаётся в памяти — для «Отменить»
+        used = any(c["mid"] == mid for c in self.clips) or any(i.get("mid") == mid for i in self.items)
+        if ask and used and not messagebox.askyesno(APP, "Файл используется на таймлайне.\n"
+                                                         "Убрать его вместе с клипами?", parent=self.root):
+            return
+        self.checkpoint()
+        self.removed_media[mid] = self.media_order.index(mid)
+        self.media_order.remove(mid)  # сам файл остаётся в памяти — для «Отменить»
         if used:
-            self.checkpoint()
             self.clips = [c for c in self.clips if c["mid"] != mid]
             self.items = [i for i in self.items if i.get("mid") != mid]
-            self.after_edit()
+        if self.library.selected == mid:
+            self.library.selected = None
+        self.after_edit()
         self.library.render()
         self.schedule_autosave()
+        if not ask:
+            self.toast(f"«{self.media[mid]['name']}» убран из проекта · Ctrl+Z — вернуть")
 
     def set_ratio(self, ratio):
         if ratio == self.ratio:
@@ -4941,29 +5730,50 @@ class App:
         e = next((e for e in layout if e.start <= probe_t < e.end), None)
         m = self.media.get(e.clip["mid"]) if e else None
         if m:
+            c = e.clip
+            tm = {"cout": c["out"], "speed": speed_of(c), "rev": is_rev(c)}
             if m["hasVideo"]:
-                rg.visual.append(Layer("main", m, e.clip["uid"], e.start, e.clip["in"], None))
+                rg.visual.append(Layer("main", m, c["uid"], e.start, c["in"], None, **tm))
             else:
                 rg.hint = "♪  " + m["name"]  # звуковой файл на главной дорожке (и с выключенным звуком)
-            if audible(m, e.clip):
-                rg.sounds.append(Sound(m, e.clip["uid"], e.start, e.clip["in"], e.clip["volume"]))
+            if audible(m, c):
+                rg.sounds.append(Sound(m, c["uid"], e.start, c["in"], c["volume"], **tm))
         text_ok = drawtext_ok(self.ffmpeg)
         for it in sorted((i for i in self.items if i["start"] <= probe_t < item_end(i)), key=lambda i: i["track"]):
             k, m = it["kind"], self.media.get(it.get("mid"))
+            tm = {"cout": it["out"], "speed": speed_of(it), "rev": is_rev(it)}
             if k == "text":
                 if text_ok:
-                    rg.visual.append(Layer("text", None, it["uid"], it["start"], 0.0, dict(it)))
+                    rg.visual.append(Layer("text", None, it["uid"], it["start"], 0.0, clone(it)))
             elif k in ("video", "image") and m:
-                rg.visual.append(Layer(k, m, it["uid"], it["start"], it["in"], dict(it)))
+                rg.visual.append(Layer(k, m, it["uid"], it["start"], it["in"], clone(it), **tm))
             if k in ("video", "audio") and m and audible(m, it):
-                rg.sounds.append(Sound(m, it["uid"], it["start"], it["in"], it["volume"]))
+                rg.sounds.append(Sound(m, it["uid"], it["start"], it["in"], it["volume"], **tm))
         if not rg.hint and rg.sounds:
             rg.hint = "♪  " + rg.sounds[0].m["name"]
         return rg
 
-    def build_regions(self, t0=0.0, min_len=PREVIEW_MIN_REGION):
+    def rev_len(self, obj, job=None):
+        """Самый длинный регион внутри клипа с «Назад», секунды таймлайна. job — (w, h, fps) экспорта,
+        None — предпросмотр. Обратный кусок целиком в памяти: у видео он короткий, у звука — 30 с файла."""
+        m = self.media.get(obj.get("mid"))
+        if not (m and m["hasVideo"] and obj.get("kind", "main") in ("main", "video")):
+            return AUDIO_REV_CHUNK / speed_of(obj)
+        if job is None:
+            return REV_CHUNK_PREVIEW
+        w, h, fps = job
+        if "kind" in obj:  # видео поверх: размер его слоя, а не кадра (200 % — вчетверо больше памяти)
+            lw = even(w * max([obj["w"]] + [k["w"] for k in obj.get("kf") or []]))
+            lh = even(lw * m["height"] / max(1, m["width"]))
+        else:
+            lw, lh = w, h
+        return rev_chunk(lw, lh, fps)
+
+    def build_regions(self, t0=0.0, min_len=PREVIEW_MIN_REGION, job=None):
         """Режет таймлайн от t0 до конца на регионы по краям всех клипов. Края главной дорожки остаются
-        всегда; край наложения ближе min_len к уже имеющемуся краю пропускается."""
+        всегда; край наложения ближе min_len к уже имеющемуся краю пропускается. Клипы с «Назад»
+        режутся ещё и внутри (rev_len): такие края добавляются последними и уступают настоящим.
+        job — (w, h, fps) экспорта."""
         T = self.total()
         if T - t0 < 1e-6:
             return []
@@ -4976,13 +5786,33 @@ class App:
             if j < len(edges) and edges[j] - b >= min_len and (b - edges[j - 1] >= min_len
                                                                or (edges[j - 1], b) in own):
                 edges.insert(j, b)
+        extra = []
+        revs = [(e.clip, e.start, e.end) for e in L if is_rev(e.clip)] + \
+            [(i, i["start"], item_end(i)) for i in self.items if is_rev(i) and i["kind"] in ("video", "audio")]
+        for obj, a, b in revs:
+            step = max(self.rev_len(obj, job), min_len, 0.01)
+            k = 1
+            while a + k * step < b - min_len:
+                extra.append(a + k * step)
+                k += 1
+        # клип с множеством ключевых кадров: каждые KF_CHUNK кадров — новый регион (выражения движения короче)
+        extra += [i["start"] + k["t"] for i in self.items if i["kind"] in ANIM_KEYS
+                  for k in (i.get("kf") or [])[KF_CHUNK::KF_CHUNK] if 0 < k["t"] < ilen(i)]
+        for x in extra:
+            if not t0 < x < T:
+                continue
+            j = bisect.bisect_left(edges, x)
+            if j < len(edges) and edges[j] - x >= min_len and x - edges[j - 1] >= min_len:
+                edges.insert(j, x)
         return [self._region(a, b, (a + b) / 2, L) for a, b in zip(edges, edges[1:]) if b - a > 1e-6]
 
     def composition_at(self, t):
         """Кадр на паузе: набор клипов в момент t."""
         T = self.total()
         ts = clamp(min(t, T - 1e-3), 0.0, max(T, 0.0))
-        return self._region(ts, ts + 0.04, ts, self.layout())
+        rg = self._region(ts, ts + 0.04, ts, self.layout())
+        rg.pf = self.preview_fps()
+        return rg
 
     def _fps_at(self, t):
         """Частота кадров того, что видно в момент t: клип главной дорожки с видео, иначе верхнее
@@ -5162,12 +5992,14 @@ class App:
     def _pv_item_box(self, it):
         """Прямоугольник наложения на холсте предпросмотра (x0, y0, x1, y1); None — его не видно."""
         ox, oy, pw, ph = self.pv_box
-        cx, cy = ox + it["x"] * pw, oy + it["y"] * ph
+        v = kf_at(it, self._pv_t() - it["start"])  # с ключевыми кадрами — где клип в этот момент
+        cx, cy = ox + v["x"] * pw, oy + v["y"] * ph
         if it["kind"] == "text":
             text = str(it.get("text") or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
             if not text.strip() or not drawtext_ok(self.ffmpeg):
                 return None
-            fs = max(4, int(round(it["size"] * ph)))
+            fs = max(4, int(round(v["size"] * ph)))
+            ref = kf_fs_ref(it, ph) if it.get("kf") else fs  # обводка и промежуток строк — как в drawtext_args
             key = (it.get("font"), fs)
             f = self._tk_fonts.get(key)
             if f is None:
@@ -5177,15 +6009,15 @@ class App:
                 f = self._tk_fonts[key] = tkfont.Font(self.root, family=family, size=-fs, weight=weight)
             lines = text.split("\n")
             tw = max(f.measure(line) for line in lines)
-            th = f.metrics("linespace") * len(lines) + round(fs * 0.1) * (len(lines) - 1)
+            th = f.metrics("linespace") * len(lines) + round(ref * 0.1) * (len(lines) - 1)
             if it.get("outline"):
-                b = 2 * max(1, round(fs / 14))
+                b = 2 * max(1, round(ref / 14))
                 tw, th = tw + b, th + b
             return cx - tw / 2, cy - th / 2, cx + tw / 2, cy + th / 2
         m = self.media.get(it.get("mid"))
         if not m:
             return None
-        wp = it["w"] * pw
+        wp = v["w"] * pw
         hp = wp * m["height"] / max(1, m["width"])
         return cx - wp / 2, cy - hp / 2, cx + wp / 2, cy + hp / 2
 
@@ -5231,7 +6063,9 @@ class App:
             if self.selection != {hit["uid"]}:
                 self.select([hit["uid"]])
             self.props.flush_pending()  # набранный текст — своим шагом, раньше перетаскивания
-            self.pv_drag = {"uid": hit["uid"], "x0": ev.x, "y0": ev.y, "orig": (hit["x"], hit["y"]),
+            u = self._pv_t() - hit["start"]
+            v = kf_at(hit, u)
+            self.pv_drag = {"uid": hit["uid"], "x0": ev.x, "y0": ev.y, "orig": (v["x"], v["y"]), "u": u,
                             "moved": False, "snap": self.begin_transient()}
         elif any(i["uid"] in self.selection for i in self.items):
             self.select([])
@@ -5249,8 +6083,12 @@ class App:
                 return
             d["moved"] = True
         _ox, _oy, pw, ph = self.pv_box
-        it["x"] = clamp(d["orig"][0] + dx / pw, -0.5, 1.5)
-        it["y"] = clamp(d["orig"][1] + dy / ph, -0.5, 1.5)
+        x, y = clamp(d["orig"][0] + dx / pw, -0.5, 1.5), clamp(d["orig"][1] + dy / ph, -0.5, 1.5)
+        if it.get("kf"):  # движется: положение — в ключевой кадр под курсором (если его нет, он появляется)
+            kf_set(it, d["u"], x=x, y=y)
+            self.timeline.redraw()
+        else:
+            it["x"], it["y"] = x, y
         self._draw_pv_selection()
         self.show_still()
 
@@ -5278,6 +6116,7 @@ class App:
 
     def _update_timecode(self):
         self.tc_label.configure(text=f"{fmt_time(self.playhead)} / {fmt_time(self.total())}")
+        self.props.on_playhead()
 
     # --- медиа
     def _probe_safe(self, path):
@@ -5431,15 +6270,31 @@ class App:
                 order.append(c["mid"])
         index = {mid: i for i, mid in enumerate(order)}
         return {
-            "app": APP, "v": 2, "name": self.name, "ratio": self.ratio, "path": self.project_path,
+            "app": APP, "v": 3, "name": self.name, "ratio": self.ratio, "path": self.project_path,
             "playhead": round(self.playhead, 3),
             "media": [self.media[mid]["path"] for mid in order],
             "library": [mid in self.media_order for mid in order],
-            "clips": [{"m": index[c["mid"]], "in": round(c["in"], 4), "out": round(c["out"], 4),
-                       "volume": c["volume"], "muted": c["muted"]} for c in self.clips if c["mid"] in index],
+            "clips": [dict({"m": index[c["mid"]], "in": round(c["in"], 4), "out": round(c["out"], 4),
+                            "volume": c["volume"], "muted": c["muted"]}, **self._speed_data(c))
+                      for c in self.clips if c["mid"] in index],
             "items": [self._item_data(it, index) for it in self.items
                       if it["kind"] == "text" or it.get("mid") in index],
         }
+
+    @staticmethod
+    def _speed_data(c):
+        """Скорость и «Назад» для файла проекта — только если они не обычные (файл версии 3)."""
+        d = {}
+        if speed_of(c) != 1:
+            d["speed"] = speed_of(c)
+        if is_rev(c):
+            d["rev"] = True
+        return d
+
+    @staticmethod
+    def _parse_speed(d):
+        """(скорость, «Назад») из записи файла проекта; в файлах версий 1 и 2 их нет — 1× и вперёд."""
+        return clamp(to_float(d.get("speed"), 1.0), 0.25, 4.0), bool(d.get("rev"))
 
     @staticmethod
     def _item_data(it, index):
@@ -5450,7 +6305,7 @@ class App:
         if k != "text":
             d["m"] = index[it["mid"]]
         if k in ("video", "audio"):
-            d.update(volume=it["volume"], muted=it["muted"])
+            d.update(volume=it["volume"], muted=it["muted"], **App._speed_data(it))
         if k != "audio":
             d.update(x=round(it["x"], 4), y=round(it["y"], 4))
         if k in ("video", "image"):
@@ -5458,7 +6313,31 @@ class App:
         if k == "text":
             d.update(text=it["text"], font=it["font"], size=round(it["size"], 4), color=it["color"],
                      outline=it["outline"])
+        if k in ANIM_KEYS and it.get("kf"):  # файл версии 3
+            d["kf"] = [{q: round(p[q], 4) for q in ("t",) + ANIM_KEYS[k]} for p in it["kf"]]
         return d
+
+    @staticmethod
+    def _parse_kf(raw, it):
+        """Ключевые кадры из файла проекта (до 500); испорченные записи пропускаются, без них клип стоит на месте."""
+        if not isinstance(raw, list):
+            return []
+        lim = {"x": (-0.5, 1.5), "y": (-0.5, 1.5), "w": (0.05, 2.0), "size": (0.02, 0.4)}
+        out = []
+        for q in raw[:500]:
+            t = to_float(q.get("t"), None) if isinstance(q, dict) else None
+            if t is None:
+                continue
+            k = {"t": clamp(t, -24 * 3600.0, 24 * 3600.0)}
+            for key in ANIM_KEYS[it["kind"]]:
+                k[key] = clamp(to_float(q.get(key), it[key]), *lim[key])
+            out.append(k)
+        out.sort(key=lambda k: k["t"])
+        kf = []
+        for k in out:
+            if not kf or k["t"] - kf[-1]["t"] >= 0.001:
+                kf.append(k)
+        return kf
 
     def _parse_item(self, d, idx_to_mid):
         """Клип свободной дорожки из файла проекта; None — запись испорчена или файла нет."""
@@ -5491,10 +6370,11 @@ class App:
                 dur = m["duration"]
                 a = clamp(to_float(d.get("in")), 0.0, dur)
                 b = clamp(to_float(d.get("out"), dur), 0.0, dur)
-                if b - a < MIN_CLIP / 2:
+                speed, rev = self._parse_speed(d)
+                if (b - a) / speed < MIN_CLIP / 2:
                     return None
                 it.update({"in": a, "out": b, "volume": clamp(to_float(d.get("volume"), 1.0), 0.0, 2.0),
-                           "muted": bool(d.get("muted"))})
+                           "muted": bool(d.get("muted")), "speed": speed, "rev": rev})
             else:
                 n = to_float(d.get("out"), STILL_DEFAULT if kind == "image" else TEXT_DEFAULT) - to_float(d.get("in"))
                 it.update({"in": 0.0, "out": clamp(n, MIN_CLIP / 2, MAX_STILL)})
@@ -5513,6 +6393,10 @@ class App:
                            "color": color if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color)
                            else "#ffffff",
                            "outline": bool(d.get("outline", True))})
+            if kind in ANIM_KEYS:
+                kf = self._parse_kf(d.get("kf"), it)
+                if kf:
+                    it["kf"] = kf
             return it
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -5623,6 +6507,7 @@ class App:
             self.pause()
             self.media.clear()
             self.media_order.clear()
+            self.removed_media.clear()
             self.clips = []
             self.items = []
             self.selection.clear()
@@ -5646,11 +6531,12 @@ class App:
                 dur = self.media[mid]["duration"]
                 a = clamp(to_float(c.get("in")), 0.0, dur)
                 b = clamp(to_float(c.get("out"), dur), 0.0, dur)
-                if b - a < MIN_CLIP / 2:
+                speed, rev = self._parse_speed(c)
+                if (b - a) / speed < MIN_CLIP / 2:
                     continue
                 self.clips.append({"uid": new_uid(), "mid": mid, "in": a, "out": b,
                                    "volume": clamp(to_float(c.get("volume"), 1.0), 0.0, 2.0),
-                                   "muted": bool(c.get("muted"))})
+                                   "muted": bool(c.get("muted")), "speed": speed, "rev": rev})
             for d in data.get("items") or []:  # в файле версии 1 их нет
                 it = self._parse_item(d, idx_to_mid)
                 if it is not None:
@@ -5716,6 +6602,7 @@ class App:
         self.pause()
         self.media.clear()
         self.media_order.clear()
+        self.removed_media.clear()
         self.clips = []
         self.items = []
         self.selection.clear()
@@ -5818,7 +6705,7 @@ class App:
 
     # --- клавиатура
     VK = {83: "S", 81: "Q", 87: "W", 77: "M", 68: "D", 90: "Z", 89: "Y", 65: "A", 69: "E", 73: "I", 79: "O",
-          84: "T"}
+          84: "T", 75: "K"}
 
     def _click_focus(self, ev):
         """Щелчок мимо поля ввода (ползунок, полоса прокрутки) снимает с него фокус,
@@ -5879,8 +6766,13 @@ class App:
             self.toggle_mute()
         elif letter == "T":
             self.add_text()
+        elif letter == "K":
+            self.add_keyframe()
         elif ks in ("Delete", "BackSpace"):
-            self.delete_selected()
+            if w is self.library.canvas and self.library.selected in self.media_order:
+                self.remove_media(self.library.selected, ask=False)  # выбран файл в медиатеке
+            else:
+                self.delete_selected()
         elif ks in ("Left", "Right"):
             self.step(-1 if ks == "Left" else 1, big=shift)
         elif ks == "Home":
