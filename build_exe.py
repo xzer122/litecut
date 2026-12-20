@@ -6,6 +6,7 @@
 программа найдёт установленный ffmpeg или ffmpeg.exe/ffprobe.exe, положенные рядом с exe.
 """
 import os
+import shutil
 import re
 import struct
 import subprocess
@@ -107,7 +108,10 @@ def main():
            "--exclude-module", "lib2to3", "--exclude-module", "sqlite3", "--exclude-module", "xmlrpc",
            SRC]
     print(" ".join(cmd))
-    subprocess.run(cmd, check=True)
+    try:
+        subprocess.run(cmd, check=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)  # промежуточные файлы PyInstaller больше не нужны
     exe = os.path.join(HERE, "LiteCut.exe")
     print(f"\nГотово: {exe}  ({os.path.getsize(exe) / 1048576:.1f} МБ)")
 

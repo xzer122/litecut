@@ -1,0 +1,115 @@
+# LiteCut
+
+[Русский](README.md) | **English**
+
+A simple, lightweight video cutter in the spirit of Clipchamp, without AI features or clutter.
+The whole program is one file, `LiteCut.exe` (built from `litecut.py`, about 200 KB of source
+code). The only thing it needs is ffmpeg; no third-party libraries are required.
+
+The interface is in Russian. Button names are given below in Russian with a translation.
+
+## Getting started
+
+The easiest way is to double-click `LiteCut.exe` (about 10 MB, no Python needed). You can move it
+to any folder or to another computer. On first launch Windows may show a SmartScreen warning
+because the program is not digitally signed: click "More info", then "Run anyway".
+
+To run from source instead, double-click `LiteCut.bat` or run:
+
+```powershell
+python litecut.py
+```
+
+ffmpeg is not bundled because it weighs about 200 MB. If ffmpeg is not installed, a yellow bar
+with the «Установить ffmpeg» (Install ffmpeg) button appears at the top of the window. It installs
+ffmpeg with winget. To do the same by hand:
+
+```powershell
+winget install -e --id Gyan.FFmpeg.Essentials
+```
+
+You can also skip the installation: put `ffmpeg.exe` and `ffprobe.exe` next to `LiteCut.exe`.
+
+## Building the exe
+
+After changing `litecut.py`, rebuild the exe like this (requires PyInstaller,
+`python -m pip install pyinstaller`):
+
+```powershell
+python build_exe.py
+```
+
+The new `LiteCut.exe` appears in the project folder.
+
+## Features
+
+- **Import**: the «Импорт» (Import) button, or drag files from Explorer into the window. A file
+  dropped on the timeline lands exactly where you drop it.
+- **Preview with sound**: the picture follows the audio precisely. When paused, the exact frame
+  under the playhead is shown.
+- **Timeline**: frame thumbnails and audio waveform, zoom, scrolling, snapping to clip edges.
+- **Split** a clip at the playhead (S).
+- **Trim** a clip: drag its edge with the mouse, or press Q (remove the part before the playhead)
+  and W (remove the part after the playhead).
+- **Reorder** clips by dragging, **duplicate** (Ctrl+D), **delete** (Delete).
+  Gaps between clips close automatically.
+- **Volume** per clip from 0 to 200 %, and mute (M).
+- **Overlay tracks** (up to 4): pictures (PNG, JPG, BMP, WEBP, GIF, TIFF) and videos on top of the
+  main video. Drag a file from the media library onto the strip above the main track, or choose
+  «Наложить поверх видео» (Overlay on video) in the library menu. A picture added with the "+"
+  button always goes on top of the video.
+- **Audio tracks** (up to 3): music and sounds below the main video, mixed with its sound.
+  An audio file from the media library always goes to an audio track.
+- **Text**: the «Текст» (Text) button or the T key. Font, size, colour and outline are set in the
+  panel on the right.
+- **Position in the frame**: drag a picture, video or text with the mouse right on the preview;
+  set its size with the «Размер» (Size) slider in the panel on the right.
+- **Aspect ratio**: 16:9, 9:16, 1:1, 4:3 or "same as the video". Video of a different shape is
+  fitted with black bars.
+- **Undo / redo** (Ctrl+Z / Ctrl+Y), up to 200 steps.
+- **Export** to MP4 (H.264 + AAC): resolution from 480p to 4K or the original, three quality
+  levels, choice of frame rate. Audio stays in sync with the picture at every clip boundary.
+- **Fast export without re-encoding**: the video is copied with no quality loss and many times
+  faster. Each clip starts at the nearest keyframe, so it may begin slightly earlier (usually a
+  fraction of a second for phone videos). Volume and mute still work; aspect ratio and resolution
+  stay as in the source. Available when all clips come from videos of the same format and the
+  project has no extra tracks (overlays, text, audio).
+- **Compress to 20 MB** (the «Сжать до 20 МБ» button in the export window): makes a file that
+  fits Discord's free upload limit (20 MB). Resolution and quality are chosen automatically from
+  the video length, and the file always comes out under 20 MB. Videos longer than about
+  15 minutes do not fit into 20 MB.
+- **Projects**: «Проект → Сохранить» (Project → Save) creates a `.lcut` file. Your work is also
+  saved automatically and restored on the next launch. If a source file goes missing, the previous
+  version of the project is kept in `%LOCALAPPDATA%\LiteCut\восстановление-….lcut`.
+- If you open the program a second time, it asks whether you want a second window. Autosave is
+  off in the second window so it cannot overwrite the work in the first one.
+
+## Keyboard shortcuts
+
+Letter keys also work with the Russian keyboard layout.
+
+| Key | Action |
+|---|---|
+| Space | play / pause |
+| S | split |
+| Q / W | trim the start / end up to the playhead |
+| Delete | delete the selected clips |
+| Ctrl+D | duplicate |
+| M | mute / unmute the clip |
+| T | add text |
+| ← / → | one frame back / forward (with Shift: 1 second) |
+| Home / End | go to the start / end |
+| Ctrl+Z / Ctrl+Y | undo / redo |
+| Ctrl+wheel, + / − | timeline zoom; `\` fits the whole timeline |
+| Ctrl+A | select all clips |
+| Ctrl+I / Ctrl+E | import / export |
+| Ctrl+S / Ctrl+O | save / open a project |
+
+Ctrl-click or Shift-click adds a clip to the selection. Right-click a clip to open its menu.
+
+## Where files are stored
+
+- Autosave, settings and log: `%LOCALAPPDATA%\LiteCut\`
+  (`autosave.lcut`, `settings.json`, `litecut.log`).
+- Exported videos go to the "Videos" folder by default.
+- The program never modifies your source files.
