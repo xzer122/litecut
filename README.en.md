@@ -75,6 +75,13 @@ The new `LiteCut.exe` appears in the project folder.
   (Size): the second keyframe is added by itself, and the clip moves from one point to the other.
   The diamonds on the clip in the timeline are its keyframes: click a diamond to put the playhead
   on it; «✕» in the panel removes that keyframe.
+- **Transitions** in the spirit of old PowerPoint, 16 of them: blinds, checkerboard, comb, random
+  bars, dissolve, clock, wheel, diamond, push, doors, cube, flip, newsflash, vortex, fly away and
+  bounce. Select a main track clip and open the list under «Переход» (Transition) in the panel on
+  the right, or right-click the clip → «Переход…». The transition plays at the start of that clip
+  for 0.2 to 3 seconds: the previous clip freezes on its last frame, and the video length and the
+  sound do not change. There is also «Случайный» (Random) and «Применить ко всем клипам» (Apply to
+  all clips).
 - **Aspect ratio**: 16:9, 9:16, 1:1, 4:3 or "same as the video". Video of a different shape is
   fitted with black bars.
 - **Undo / redo** (Ctrl+Z / Ctrl+Y), up to 200 steps.
@@ -84,8 +91,8 @@ The new `LiteCut.exe` appears in the project folder.
   faster. Each clip starts at the nearest keyframe, so it may begin slightly earlier (usually a
   fraction of a second for phone videos). Volume and mute still work; aspect ratio and resolution
   stay as in the source. Available when all clips come from videos of the same format, the
-  project has no extra tracks (overlays, text, audio), and no clip has a changed speed or
-  «Назад» (Reverse) turned on.
+  project has no extra tracks (overlays, text, audio) or transitions, and no clip has a changed
+  speed or «Назад» (Reverse) turned on.
 - **Compress to 20 MB** (the «Сжать до 20 МБ» button in the export window): makes a file that
   fits Discord's free upload limit (20 MB). Resolution and quality are chosen automatically from
   the video length, and the file comes out under 20 MB. Videos longer than 14:48 do not fit
@@ -94,7 +101,8 @@ The new `LiteCut.exe` appears in the project folder.
 - **Projects**: «Проект → Сохранить» (Project → Save) creates a `.lcut` file. Your work is also
   saved automatically and restored on the next launch. If a source file goes missing, the previous
   version of the project is kept in `%LOCALAPPDATA%\LiteCut\восстановление-….lcut`. A project
-  saved by version 1.2 also opens in 1.1, but without speed, reverse and motion.
+  saved by version 1.3 also opens in older versions: in 1.2 without transitions, in 1.1 also
+  without speed, reverse and motion.
 - If you open the program a second time, it asks whether you want a second window. Autosave is
   off in the second window so it cannot overwrite the work in the first one.
 
