@@ -50,7 +50,9 @@ The new `LiteCut.exe` appears in the project folder.
 - **Timeline**: frame thumbnails and audio waveform, zoom, scrolling, snapping to clip edges.
 - **Split** a clip at the playhead (S).
 - **Trim** a clip: drag its edge with the mouse, or press Q (remove the part before the playhead)
-  and W (remove the part after the playhead).
+  and W (remove the part after the playhead). Trimmed parts come back the same way: drag the edge
+  back. To extend a clip to the left, bring its start to the left border of the window and hold:
+  the clip keeps growing while the file has more to show.
 - **Reorder** clips by dragging, **duplicate** (Ctrl+D), **delete** (Delete).
   Gaps between clips close automatically.
 - **Volume** per clip from 0 to 200 %, and mute (M).

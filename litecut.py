@@ -38,7 +38,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 APP = "LiteCut"
-VERSION = "1.3"
+VERSION = "1.3.1"
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
 if IS_WIN:
@@ -49,6 +49,7 @@ AUTOSAVE_PATH = os.path.join(DATA_DIR, "autosave.lcut")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
 
 MIN_CLIP = 0.1            # минимальная длина клипа, с
+TRIM_END = "дальше в файле ничего нет"
 MAX_PPS = 400.0           # максимальный масштаб таймлайна, пикселей в секунду
 PEAKS_PER_SEC = 50        # точность волны звука на таймлайне
 AUDIO_RATE = 48000
@@ -1737,20 +1738,22 @@ class Grabber:
         self.job = None
         self.busy = False
         self.want = None  # кадр, который нужен сейчас; запоздавшие результаты не показываем
+        self.live = None  # (файл, ширина, высота), пока тянут край: тогда показываем и запоздавшие — видно, где край
         self.cache: collections.OrderedDict = collections.OrderedDict()
 
-    def request(self, m, t, w, h):
+    def request(self, m, t, w, h, live=False):
         """Кадр одного файла: главная дорожка без наложений и край клипа, пока его тянут."""
         ff = self.app.ffmpeg
 
         def grab():  # у самого конца файла кадра ровно в t может не быть — берём последний
             return extract_frame(ff, m, t, w, h, accurate=True) or extract_last_frame(ff, m, t, w, h)
-        self.request_fn((m["id"], round(t, 3), w, h), grab, w, h)
+        self.request_fn((m["id"], round(t, 3), w, h), grab, w, h, (m["id"], w, h) if live else None)
 
-    def request_fn(self, key, fn, w, h):
+    def request_fn(self, key, fn, w, h, live=None):
         """fn() в фоне возвращает PPM (или None); key — для кэша и чтобы не показать устаревший кадр."""
-        self.want = key
+        self.want, self.live = key, live
         if key in self.cache:
+            self.live = None  # нужный кадр уже на экране: запоздавший его не заменит
             self.cache.move_to_end(key)
             with self.lock:
                 self.job = None
@@ -1764,7 +1767,7 @@ class Grabber:
         threading.Thread(target=self._run, daemon=True, name="grab").start()
 
     def cancel(self):
-        self.want = None
+        self.want = self.live = None
         with self.lock:
             self.job = None
 
@@ -1788,7 +1791,8 @@ class Grabber:
             self.cache[key] = ppm
             while len(self.cache) > 48:
                 self.cache.popitem(last=False)
-        if key != self.want or self.app.player.playing:
+        late = key != self.want
+        if self.app.player.playing or late and (ppm is None or (key[0], *key[2:]) != self.live):
             return
         if ppm is None:  # за концом видеодорожки (звук длиннее видео) — чёрный кадр
             self.app.show_frame(None, w, h)
@@ -3551,6 +3555,8 @@ class Timeline:
         self._redraw_job = None
         self._autoscroll_job = None
         self._last_x = self._last_y = None
+        self._press_x = 0
+        self._autoscroll_t0, self._autoscroll_dir = 0.0, 0  # когда и в какую сторону началась автопрокрутка
         c = self.canvas
         c.bind("<Configure>", lambda e: self.on_model_change())
         c.bind("<ButtonPress-1>", self._press)
@@ -3582,8 +3588,13 @@ class Timeline:
     def t_of(self, x):
         return (x - self.PAD + self.scroll_x) / self.pps
 
+    def _left_drag(self):
+        """Перетаскивание, если сейчас тянут левый край клипа, иначе None."""
+        return self.drag if self.drag and self.drag.get("side") == "l" else None
+
     def content_w(self):
-        return 2 * self.PAD + self.app.total() * self.pps + self.width() * 0.3
+        d = self._left_drag()  # правый край клипа при этом стоит на месте — ширина прежняя, как при нажатии
+        return 2 * self.PAD + (d["total"] if d else self.app.total()) * self.pps + self.width() * 0.3
 
     def _fit_pps(self):
         return clamp((self.width() - 2 * self.PAD - px(30)) / max(self.app.total(), 1.0), 0.01, MAX_PPS)
@@ -3591,8 +3602,15 @@ class Timeline:
     def min_pps(self):
         return min(self._fit_pps(), 20.0)
 
+    def _scroll_min(self):
+        """Обычно 0. Пока тянут левый край клипа — место, дальше которого он не вытянется. У главной дорожки оно
+        бывает и левее начала таймлайна: иначе первый клип, стоящий у края окна, влево не удлинить."""
+        d = self._left_drag()
+        return min(d["scroll0"], d["least"] * self.pps) if d else 0.0
+
     def _clamp_scroll(self):
-        self.scroll_x = clamp(self.scroll_x, 0.0, max(0.0, self.content_w() - self.width()))
+        lo = self._scroll_min()
+        self.scroll_x = clamp(self.scroll_x, lo, max(lo, 0.0, self.content_w() - self.width()))
 
     def rows(self):
         """Строки сверху вниз: (ключ, y0, y1) в координатах холста, y1 без промежутка. Ключи: «new_v»,
@@ -3620,7 +3638,9 @@ class Timeline:
         if h != self._canvas_h:  # высота меняет размер предпросмотра — только когда число дорожек изменилось
             self._canvas_h = h
             self.canvas.configure(height=h)
-        if self.auto_fit:
+        if self.drag and self.drag.get("side"):
+            pass  # тянут край клипа: масштаб не меняется, пока мышь не отпустят
+        elif self.auto_fit:
             self.pps = self._fit_pps()
             self.scroll_x = 0.0
         else:
@@ -3637,6 +3657,9 @@ class Timeline:
         self.set_pps(self.pps * factor, anchor_x)
 
     def set_pps(self, p, anchor_x=None):
+        if self.drag and self.drag.get("side"):
+            self._sync_zoom()
+            return
         W = self.width()
         if anchor_x is None:
             xp = self.x_of(self.app.playhead)
@@ -3674,6 +3697,8 @@ class Timeline:
         self.redraw()
 
     def _wheel(self, ev):
+        if self.drag and self.drag.get("side"):  # тянут край клипа — он бы оторвался от мыши
+            return
         if ev.state & 0x4:
             self.zoom(1.2 ** (ev.delta / 120.0), ev.x)
         else:
@@ -3791,8 +3816,9 @@ class Timeline:
                               text="Новая дорожка", fill=C["text"], font=F["tiny"])
         if self.trim_tip:
             tx, text = self.trim_tip
-            tid = c.create_text(clamp(tx, px(80), W - px(80)), self.RULER_H / 2, text=text, fill="#ffffff",
-                                font=F["small"])
+            tid = c.create_text(tx, self.RULER_H / 2, text=text, fill="#ffffff", font=F["small"])
+            half = (c.bbox(tid)[2] - c.bbox(tid)[0]) / 2 + px(10)  # подсказка видна целиком и у самого края
+            c.coords(tid, clamp(tx, half, max(half, W - half)), self.RULER_H / 2)
             bb = c.bbox(tid)
             c.create_rectangle(bb[0] - px(6), bb[1] - px(2), bb[2] + px(6), bb[3] + px(2), fill=C["accent"],
                                outline="")
@@ -4032,6 +4058,7 @@ class Timeline:
         app = self.app
         kind, e, _row = self._hit(ev.x, ev.y)
         self._last_x, self._last_y = ev.x, ev.y
+        self._press_x = ev.x
         # ромбик ключевого кадра проверяется раньше краёв: щелчок по нему ставит курсор на этот кадр
         kf_t = self._kf_hit(e, ev.x, ev.y) if kind in ("item", "iedge-l", "iedge-r") else None
         if kf_t is not None:
@@ -4052,6 +4079,9 @@ class Timeline:
                          "x0": ev.x, "in": clip["in"], "out": clip["out"], "dur": m["duration"],
                          "fps": m.get("fps") or 30.0, "snap": app.begin_transient(),
                          "speed": speed_of(clip), "rev": is_rev(clip), "len": clen(clip)}
+            d = self.drag  # least — самое раннее начало: сколько файла есть перед клипом
+            d["least"] = d["start"] - max(0.0, d["dur"] - d["out"] if d["rev"] else d["in"]) / d["speed"]
+            d["scroll0"], d["total"] = self.scroll_x, app.total()
         elif kind == "clip":
             self.drag = {"type": "clip", "entry": e, "x0": ev.x, "moved": False,
                          "add": bool(ev.state & 0x5)}
@@ -4070,7 +4100,13 @@ class Timeline:
                          "in": it["in"], "out": it["out"], "lo": lo, "hi": hi, "dur": m["duration"],
                          "fps": m.get("fps") or 30.0, "snap": app.begin_transient(),
                          "cands": self._snap_cands(it), "speed": speed_of(it), "rev": is_rev(it), "len": ilen(it),
-                         "kf0": clone(it.get("kf") or [])}
+                         "kf0": clone(it.get("kf") or []), "scroll0": self.scroll_x,
+                         "total": app.total()}
+            d = self.drag  # file — где клип начался бы, если взять весь файл; least — самое раннее начало
+            d["file"] = d["start"] - max(0.0, d["dur"] - d["out"] if d["rev"] else d["in"]) / d["speed"]
+            if it["kind"] in ("image", "text"):  # у картинки и текста in = 0, out — длина
+                d["file"] = d["start"] + d["len"] - MAX_STILL
+            d["least"] = max(d["lo"], 0.0, d["file"])
 
     def _motion(self, ev):
         self._last_x, self._last_y = ev.x, ev.y
@@ -4181,10 +4217,13 @@ class Timeline:
         end = d["start"] + d["len"]
         last = 1.0 / max(1.0, d["fps"])
         if d["side"] == "l":
-            before = (d["dur"] - d["out"] if rev else d["in"]) / sp  # сколько файла есть перед началом клипа
-            lo = max(d["lo"], 0.0, end - MAX_STILL if still else d["start"] - before)
+            lo = d["least"]
             ns = d["start"] + dt
             s = self._snap_near(ns, d["cands"])
+            stop = ""
+            if d["start"] + dt < lo - 1e-6 and not still:  # край упёрся — подсказка, во что именно
+                stop = " · " + (TRIM_END if d["file"] >= lo else "мешает соседний клип" if lo > EPS_T
+                                else "начало таймлайна: сдвиньте клип вправо")
             ns = max(lo, min(end - MIN_CLIP, s[1] if s else ns))
             if still:
                 it["out"] = end - ns
@@ -4197,7 +4236,7 @@ class Timeline:
                 it["kf"] = [dict(k, t=k["t"] - (ns - d["start"])) for k in d["kf0"]]
             if it["kind"] == "video":
                 app.peek(it["mid"], max(it["in"], it["out"] - last) if rev else it["in"])
-            self.trim_tip = (x, f"начало {fmt_time(ns)} · длительность {fmt_time(end - ns)}")
+            self.trim_tip = (x, f"начало {fmt_time(ns)} · длительность {fmt_time(end - ns)}{stop}")
         else:
             after = (d["in"] if rev else d["dur"] - d["out"]) / sp  # сколько файла есть после конца клипа
             hi = min(d["hi"], d["start"] + MAX_STILL if still else end + after)
@@ -4224,7 +4263,7 @@ class Timeline:
         snap_px = px(8)
         last = 1.0 / max(1.0, d["fps"])
         if d["side"] == "l":
-            lo, hi = -(d["dur"] - d["out"] if rev else d["in"]) / sp, L0 - MIN_CLIP
+            lo, hi = d["least"] - d["start"], L0 - MIN_CLIP
             dl = clamp(dt, lo, hi)
             if abs(d["start"] + dl - ph) * self.pps < snap_px:
                 dl = clamp(ph - d["start"], lo, hi)
@@ -4235,7 +4274,8 @@ class Timeline:
             self.gap = (d["index"], dl * self.pps)
             edge = clip["out"] if rev else clip["in"]
             app.peek(clip["mid"], max(clip["in"], clip["out"] - last) if rev else clip["in"])
-            self.trim_tip = (x, f"начало {fmt_time(edge)} · длительность {fmt_time(clen(clip))}")
+            stop = f" · {TRIM_END}" if dt < lo - 1e-6 and dl <= lo else ""
+            self.trim_tip = (x, f"начало {fmt_time(edge)} · длительность {fmt_time(clen(clip))}{stop}")
         else:
             lo, hi = -(L0 - MIN_CLIP), (d["in"] if rev else d["dur"] - d["out"]) / sp
             dl = clamp(dt, lo, hi)
@@ -4257,6 +4297,8 @@ class Timeline:
             return
         app = self.app
         if d["type"] == "trim":
+            if self.gap and self.gap[1] < 0:  # клип вырос влево: его начало — там, где отпустили мышь, но на экране
+                self.scroll_x = min(self.scroll_x - self.gap[1], d["start"] * self.pps)
             self.gap = None
             self.trim_tip = None
             app.commit_transient(d["snap"])
@@ -4291,9 +4333,21 @@ class Timeline:
             else:
                 app.select([uid])
 
+    def _scroll_speed(self, x):
+        """Скорость автопрокрутки, px за шаг: у краёв таймлайна — тем быстрее, чем ближе к краю и дальше за ним."""
+        W, zone, left = self.width(), px(30), px(30)
+        if self.drag and self.drag.get("side") == "l":
+            # Край первого клипа и так стоит в этой зоне: прокрутка — только когда мышь ушла левее нажатия
+            left = clamp(self._press_x - px(4), px(4), zone)
+        if x > W - zone:
+            return x - (W - zone)
+        if x >= left:
+            return 0
+        return (x - left) * zone / left if x >= 0 else x - zone
+
     def _autoscroll_check(self, x):
-        W, zone = self.width(), px(30)
-        if (x < zone or x > W - zone) and self._autoscroll_job is None:
+        if self._scroll_speed(x) and self._autoscroll_job is None:
+            self._autoscroll_dir = 0
             self._autoscroll_job = self.canvas.after(30, self._autoscroll_step)
 
     def _stop_autoscroll(self):
@@ -4307,8 +4361,14 @@ class Timeline:
             return
         if self.drag["type"] in ("clip", "item") and not self.drag["moved"]:
             return
-        x, W, zone = self._last_x, self.width(), px(30)
-        speed = (x - zone) if x < zone else (x - (W - zone)) if x > W - zone else 0
+        x = self._last_x
+        speed = self._scroll_speed(x)
+        way = (speed > 0) - (speed < 0)
+        if way != self._autoscroll_dir:  # новое направление — разгон с начала
+            self._autoscroll_dir, self._autoscroll_t0 = way, time.monotonic()
+        if self._left_drag():  # держат дольше секунды — разгоняемся, но не больше экрана за шаг
+            held, top = time.monotonic() - self._autoscroll_t0, self.width() / 0.8
+            speed = clamp(speed * 2 ** clamp((held - 1.0) / 0.7, 0.0, 10.0), -top, top)
         if not speed:
             return
         old = self.scroll_x
@@ -6183,7 +6243,7 @@ class App:
         m = self.media.get(mid)
         if m and m["hasVideo"] and self.ffmpeg:
             pw, ph = self.pv_size
-            self.grabber.request(m, src_t, pw, ph)
+            self.grabber.request(m, src_t, pw, ph, live=True)
 
     def show_still(self):
         if self._still_job is not None:
