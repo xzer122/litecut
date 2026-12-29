@@ -38,7 +38,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinter import font as tkfont
 
 APP = "LiteCut"
-VERSION = "1.3.1"
+VERSION = "1.4"
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
 if IS_WIN:
@@ -72,12 +72,14 @@ KF_EPS = 0.01             # курсор «на ключевом кадре», �
 KF_CHUNK = 24             # регион охватывает не больше стольких ключевых кадров клипа: длина команды ffmpeg ограничена
 ANIM_KEYS = {"video": ("x", "y", "w"), "image": ("x", "y", "w"), "text": ("x", "y", "size")}
 TRANSITIONS = {  # переход в начале клипа главной дорожки: ключ -> название
+    "fade": "Плавная смена", "black": "Через чёрный",
     "blinds": "Жалюзи", "checker": "Шашки", "comb": "Гребёнка", "bars": "Случайные полосы",
     "dissolve": "Растворение", "clock": "Часы", "wheel": "Колесо", "diamond": "Ромб",
     "push": "Выталкивание", "doors": "Двери", "cube": "Куб", "flip": "Переворот",
     "news": "Срочные новости", "vortex": "Вихрь", "fly": "Улёт", "bounce": "Плюх",
 }
 TR_DEFAULT, TR_MIN, TR_MAX = 1.0, 0.2, 3.0  # длина перехода, с
+FADE_MAX = 3.0            # самое длинное появление и затухание клипа, с
 IMAGE_FORMATS = {"image2", "png_pipe", "jpeg_pipe", "bmp_pipe", "webp_pipe", "tiff_pipe", "gif", "webp_anim"}
 FONTS = {  # ключ: (название в интерфейсе, файл в %WINDIR%\Fonts, семейство Tk, насыщенность Tk)
     "segoeuib": ("Segoe UI", "segoeuib.ttf", "Segoe UI", "bold"),
@@ -128,7 +130,7 @@ ICONS = {
     "mute": ("\uE74F", "×"), "zoomin": ("\uE8A3", "+"), "zoomout": ("\uE71F", "−"), "fit": ("\uE9A6", "↔"),
     "copy": ("\uE8C8", "⧉"), "menu": ("\uE700", "☰"), "video": ("\uE714", "▣"), "music": ("\uE8D6", "♪"),
     "trimstart": (None, "⇤"), "trimend": (None, "⇥"), "ratio": ("\uE7B5", "▭"), "warn": ("\uE7BA", "⚠"),
-    "text": ("\uE8D2", "T"), "picture": ("\uE8B9", "▣"),
+    "join": ("\uE71B", "∪"), "text": ("\uE8D2", "T"), "picture": ("\uE8B9", "▣"),
 }
 
 
@@ -801,9 +803,95 @@ def tr_len(c):
     return n if n - tr["dur"] < MIN_CLIP else tr["dur"]
 
 
+def fades(c):
+    """(появление, затухание) клипа, секунды таймлайна: "fin" и "fout" в модели, не длиннее самого клипа."""
+    n = clen(c)
+    return min(c.get("fin", 0.0), n), min(c.get("fout", 0.0), n)
+
+
+def fade_on(c, a, b):
+    """(появление, затухание, длина клипа) для куска клипа [a, b) в секундах от его начала; часть, которая
+    этот кусок не задевает, — 0. None — кусок целиком виден и слышен как обычно."""
+    (fin, fout), n = fades(c), clen(c)
+    fin, fout = fin if a < fin - 1e-6 else 0.0, fout if b > n - fout + 1e-6 else 0.0
+    return (fin, fout, n) if fin or fout else None
+
+
+def fade_level(fade, u, F):
+    """Яркость (непрозрачность) кадра в момент u от начала клипа, 0..1. Первый кадр появления и последний кадр
+    затухания — ровно 0: ролик начинается и кончается чёрным, а не почти чёрным."""
+    fin, fout, n = fade
+    return (clamp(u / fin, 0.0, 1.0) if fin else 1.0) * (clamp((n - 1.0 / F - u) / fout, 0.0, 1.0) if fout else 1.0)
+
+
+def fade_ramps(fade, F):
+    """То же для фильтра fade: [("in" | "out", начало от начала клипа, длина)]."""
+    fin, fout, n = fade
+    return ([("in", 0.0, fin)] if fin else []) + ([("out", n - fout - 1.0 / F, fout)] if fout else [])
+
+
+def fade_vf(ramps, u0, fps):
+    """Фильтры ffmpeg для ramps на куске, который начинается через u0 секунд от их нуля. Меняется непрозрачность
+    (кадр уже yuva420p): затемнение самой яркости у видео с полным диапазоном кончается серым. fade не умеет
+    начинаться раньше нуля, поэтому время кадров сдвигается вперёд и обратно (секунда сверху — запас)."""
+    f = ",".join(f"fade=t={t}:st={st + 1:.6f}:d={d:.6f}:alpha=1" for t, st, d in ramps)
+    return (f"settb=AVTB,setpts=PTS+{u0 + 1:.6f}/TB,{f},setpts=PTS-{u0 + 1:.6f}/TB,settb=1/({fps})")
+
+
 def src_at(c, u):
     """Секунда файла через u секунд таймлайна от начала клипа (с учётом скорости и «Назад»)."""
     return c["out"] - u * speed_of(c) if is_rev(c) else c["in"] + u * speed_of(c)
+
+
+JOIN_EPS = 0.002  # с такой точностью (секунды) части клипа считаются разрезанными встык
+
+
+def can_join(a, b):
+    """Можно ли склеить клип a с идущим сразу за ним b: это соседние части одного файла без вырезанного между
+    ними, с одной скоростью и направлением. Картинка — та же самая, текст — тот же самый."""
+    kind = a.get("kind", "main")
+    if kind != b.get("kind", "main") or a.get("mid") != b.get("mid"):
+        return False
+    if kind != "main" and (a["track"] != b["track"] or abs(item_end(a) - b["start"]) > JOIN_EPS):
+        return False
+    if kind in ("text", "image"):
+        return a.get("text") == b.get("text") and ilen(a) + ilen(b) <= MAX_STILL
+    if speed_of(a) != speed_of(b) or is_rev(a) != is_rev(b):
+        return False
+    return abs(a["in"] - b["out"] if is_rev(a) else a["out"] - b["in"]) <= JOIN_EPS
+
+
+def join_kf(a, b, d):
+    """Ключевые кадры склейки a и b (d — длина a). Если части не меняли после разреза, это прежние кадры целого
+    клипа; если меняли, на стыке добавляются два кадра, чтобы каждая часть осталась там, где была."""
+    right = [dict(k, t=k["t"] + d) for k in b.get("kf") or [] if k["t"] >= -KF_EPS - 1e-6]
+    left = [k for k in a.get("kf") or [] if k["t"] <= d + KF_EPS and all(abs(k["t"] - q["t"]) > 0.002 for q in right)]
+    kf = sorted(left + right, key=lambda k: k["t"])
+    # движение — прямые между кадрами, поэтому хватает сравнить его в самих кадрах и на краях частей
+    both = [(a, 0.0, u) for u in [0.0, d - 1e-4] + [k["t"] for k in a.get("kf") or [] if 0 < k["t"] < d - 1e-4]] + \
+        [(b, d, u) for u in [0.0, clen(b)] + [k["t"] for k in b.get("kf") or [] if 0 < k["t"] < clen(b)]]
+    if kf and all(abs(v - kf_at(dict(a, kf=kf), t0 + u)[q]) < 1e-3 for c, t0, u in both for q, v in kf_at(c, u).items()):
+        return kf
+    e = d - 2 * KF_EPS
+    return [k for k in a.get("kf") or [] if k["t"] < e - KF_EPS] + [dict(kf_at(a, e), t=e), dict(kf_at(b, 0.0), t=d)] + \
+        [k for k in right if k["t"] > d + KF_EPS]
+
+
+def join_into(a, b):
+    """Продлевает a до конца b (сам b потом убирает вызывающий) — обратное разрезу: появление и переход
+    остаются от a, затухание — от b, движение — от каждой части своё, остальные свойства — от a."""
+    d = clen(a)
+    if a.get("kf") or b.get("kf"):
+        a["kf"] = join_kf(a, b, d)
+    if a.get("kind") in ("text", "image"):
+        a["out"] = d + clen(b)
+    elif is_rev(a):
+        a["in"] = b["in"]
+    else:
+        a["out"] = b["out"]
+    a.pop("fout", None)
+    if b.get("fout"):
+        a["fout"] = b["fout"]
 
 
 def src_span(c, u0, u1):
@@ -1075,6 +1163,16 @@ def transition_graph(kind, a, b, out, w, h, fps, u0, d, fast=False):
                 f"lut=y='if(gt(val,127),255,0)'[{out}m]",
                 f"[{b}][{out}m]alphamerge[{out}b]",
                 f"[{a}][{out}b]overlay=eof_action=pass:shortest=0:format=yuv420[{out}]"]
+    if kind == "fade":  # новый кадр постепенно проступает сквозь старый
+        return [f"[{a}]format=yuv420p,settb=AVTB[{out}a]", f"[{b}]format=yuv420p,settb=AVTB[{out}b]",
+                f"[{out}a][{out}b]xfade=transition=fade:duration={d:.6f}:offset={-u0:.6f}[{out}]"]
+    if kind == "black":  # старый гаснет до чёрного, затем из чёрного выходит новый
+        half = d / 2
+        ov = "overlay=eof_action=pass:shortest=0:format=yuv420"
+        return [f"color=c=black:s={w}x{h}:r={fps}[{out}k]",
+                f"[{a}]format=yuva420p,{fade_vf([('out', 0.0, half)], u0, fps)}[{out}a]",
+                f"[{b}]format=yuva420p,{fade_vf([('in', half, half)], u0, fps)}[{out}b]",
+                f"[{out}k][{out}a]{ov}[{out}m]", f"[{out}m][{out}b]{ov}[{out}]"]
     if kind == "push":
         return [f"[{a}]format=yuv444p,settb=AVTB[{out}a]", f"[{b}]format=yuv444p,settb=AVTB[{out}b]",
                 f"[{out}a][{out}b]xfade=transition=slideleft:duration={d:.6f}:offset={-u0:.6f},format=yuv420p[{out}]"]
@@ -1131,23 +1229,25 @@ def _cout(m, cin, cout):
 
 class Layer:
     """Один видимый клип внутри региона."""
-    __slots__ = ("kind", "m", "uid", "start", "cin", "it", "cout", "speed", "rev")
+    __slots__ = ("kind", "m", "uid", "start", "cin", "it", "cout", "speed", "rev", "fade")
 
-    def __init__(self, kind, m, uid, start, cin, it, cout=None, speed=1.0, rev=False):
+    def __init__(self, kind, m, uid, start, cin, it, cout=None, speed=1.0, rev=False, fade=None):
         # kind: main | video | image | text; m: файл (у текста None); start: начало клипа на таймлайне;
         # cin, cout: его «in» и «out» (секунды файла); it: копия элемента (у главной дорожки None);
-        # speed, rev: скорость и «Назад»
+        # speed, rev: скорость и «Назад»; fade: появление и затухание в этом регионе (fade_on) или None
         self.kind, self.m, self.uid, self.start, self.cin, self.it = kind, m, uid, start, cin, it
+        self.fade = fade
         self.cout, self.speed, self.rev = _cout(m, cin, cout), float(speed), bool(rev)
 
 
 class Sound:
     """Один источник звука внутри региона."""
-    __slots__ = ("m", "uid", "start", "cin", "volume", "cout", "speed", "rev", "proxy")
+    __slots__ = ("m", "uid", "start", "cin", "volume", "cout", "speed", "rev", "proxy", "fade")
 
-    def __init__(self, m, uid, start, cin, volume, cout=None, speed=1.0, rev=False):
+    def __init__(self, m, uid, start, cin, volume, cout=None, speed=1.0, rev=False, fade=None):
         self.m, self.uid, self.start, self.cin, self.volume = m, uid, start, cin, volume
         self.cout, self.speed, self.rev = _cout(m, cin, cout), float(speed), bool(rev)
+        self.fade = fade
         self.proxy = None  # экспорт: звук с изменённой скоростью, заранее собранный в файл (s16le)
 
 
@@ -1204,7 +1304,7 @@ class Region:
     def simple(self):
         """Хватает старого пути с одним файлом."""
         return (len(self.visual) == 1 and self.visual[0].kind == "main" and self.visual[0].speed == 1
-                and not self.visual[0].rev and not self.tr and not self.visual[0].m.get("gaps"))
+                and not self.visual[0].rev and not self.tr and not self.visual[0].fade and not self.visual[0].m.get("gaps"))
 
     def key(self):
         """Ключ для кэша кадров на паузе: только простые значения, никаких словарей файлов."""
@@ -1224,6 +1324,8 @@ class Region:
                     d.update({k: round(v, 4) for k, v in kf_at(ly.it, self.local(ly)).items()})
                     if ly.kind == "text":
                         d["ref"] = [min(k["size"] for k in kf), max(k["size"] for k in kf)]
+            if ly.fade:
+                d["fade"] = round(fade_level(ly.fade, self.local(ly), self.pf), 4)
             out.append(d)
         return json.dumps(out, sort_keys=True, ensure_ascii=False)
 
@@ -1296,6 +1398,7 @@ def region_video_graph(rg, local_of, w, h, fps, nframes, dur, inp, text_dir, fas
     nfr = int(math.ceil(dur * F - 1e-6)) + 1  # сколько кадров должна дать повторяемая картинка
     parts = [f"color=c=black:s={w}x{h}:r={fps}:d={dur + 0.5 / F:.6f}[b0]"]
     b = 0
+    Fp = rg.pf if inp.still else F  # частота кадров, для которой считается затухание
     for k, ly in enumerate(rg.visual):
         if ly.kind == "text":
             kf = ly.it.get("kf")
@@ -1303,7 +1406,12 @@ def region_video_graph(rg, local_of, w, h, fps, nframes, dur, inp, text_dir, fas
                 dt = drawtext_args(ly.it, w, h, text_dir, anim=(kf, local_of(ly), dur))
             else:
                 dt = drawtext_args(ly.it, w, h, text_dir, vals=kf_at(ly.it, local_of(ly)) if kf else None)
-            if dt:
+            if dt and ly.fade:  # текст рисуется на копии кадра, и проступает уже она: так буквы не темнеют из-за обводки
+                parts.append(f"[b{b}]split[u{k}][t{k}]")
+                parts.append(f"[t{k}]{dt},format=yuva420p,{fade_vf(fade_ramps(ly.fade, Fp), local_of(ly), fps)}[l{k}]")
+                parts.append(f"[u{k}][l{k}]overlay=eof_action=pass:shortest=0:format=yuv420[b{b + 1}]")
+                b += 1
+            elif dt:
                 parts.append(f"[b{b}]{dt}[b{b + 1}]")
                 b += 1
             continue
@@ -1347,8 +1455,11 @@ def region_video_graph(rg, local_of, w, h, fps, nframes, dur, inp, text_dir, fas
             pre = (f"[{idx}:{m['vindex']}]tpad=stop_mode=clone:stop_duration={1 if inp.still else 0.6},"
                    + move + f"fps={fps}:start_time=0,")
             tail = ""
+        fd = ""  # появление и затухание — прозрачностью; под клипом главной дорожки чёрный фон
+        if ly.fade:
+            fd = ",format=yuva420p," + fade_vf(fade_ramps(ly.fade, Fp), u0, fps)
         if ly.kind == "main":
-            parts.append(f"{pre}{fit_filter(w, h, fast=fast, m=m)}{tail}{rev}[l{k}]")
+            parts.append(f"{pre}{fit_filter(w, h, fast=fast, m=m)}{tail}{rev}{fd}[l{k}]")
             parts.append(f"[b{b}][l{k}]overlay=eof_action=pass:shortest=0:format=yuv420[b{b + 1}]")
         else:
             it = ly.it
@@ -1366,7 +1477,7 @@ def region_video_graph(rg, local_of, w, h, fps, nframes, dur, inp, text_dir, fas
                           [q["w"] for q in kf if u0 < q["t"] < u0 + dur])
                 maxw = even(big * w)
                 maxh = even(maxw * mh / mw)
-                parts.append(f"{pre}{sar_fix(m)}scale={maxw}:{maxh}{flags}{tail}{rev},"
+                parts.append(f"{pre}{sar_fix(m)}scale={maxw}:{maxh}{flags}{tail}{rev}{fd},"
                              f"scale=w='{sw}':h='{sh}':eval=frame{flags}[l{k}]")
                 parts.append(f"[b{b}][l{k}]overlay=x='{xe}':y='{ye}':eval=frame:eof_action=pass:shortest=0:"
                              f"format=yuv420[b{b + 1}]")
@@ -1375,7 +1486,7 @@ def region_video_graph(rg, local_of, w, h, fps, nframes, dur, inp, text_dir, fas
                 ow = even(v["w"] * w)
                 oh = even(ow * mh / mw)
                 x, y = round(v["x"] * w - ow / 2), round(v["y"] * h - oh / 2)
-                parts.append(f"{pre}{sar_fix(m)}scale={ow}:{oh}{flags}{tail}{rev}[l{k}]")
+                parts.append(f"{pre}{sar_fix(m)}scale={ow}:{oh}{flags}{tail}{rev}{fd}[l{k}]")
                 parts.append(f"[b{b}][l{k}]overlay=x={x}:y={y}:eof_action=pass:shortest=0:format=yuv420[b{b + 1}]")
         b += 1
         if ly.kind == "main" and rg.tr:  # наложения и текст рисуются уже поверх перехода
@@ -1404,7 +1515,13 @@ def region_audio_graph(rg, local_of, dur, inp):
     fmt = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,"
     for j, s in enumerate(rg.sounds):
         u0 = local_of(s)
-        end = f"volume={s.volume:.4f},apad,atrim=duration={dur:.6f}[s{j}]"
+        env = ""  # появление и затухание: как в fade_vf, afade тоже не начинается раньше нуля
+        if s.fade:
+            fin, fout, n = s.fade
+            env = (f"asetpts=PTS+{u0 + 1:.6f}/TB," + (f"afade=t=in:st=1:d={fin:.6f}," if fin else "")
+                   + (f"afade=t=out:st={n - fout + 1:.6f}:d={fout:.6f}," if fout else "")
+                   + f"asetpts=PTS-{u0 + 1:.6f}/TB,")
+        end = f"volume={s.volume:.4f},{env}apad,atrim=duration={dur:.6f}[s{j}]"
         if s.proxy:  # экспорт: звук с другой скоростью уже собран целиком — стыки регионов совпадают бит в бит
             idx = inp.add_raw(s.proxy, u0, dur)
             parts.append(f"[{idx}:a]{fmt}{end}")
@@ -2103,6 +2220,15 @@ class ExportJob:
         # Клип, который идёт через несколько кусков, продолжается ровно с того места, где кончился
         # предыдущий кусок: время считается по целым кадрам, уже записанным до этого куска.
         first = {}
+        # В файле клип занимает целое число кадров: затухание кончается на последнем из них
+        span = {}
+        for rg, (nf, _) in zip(self.regions, plan):
+            for uid in {x.uid for x in rg.visual + rg.sounds}:
+                span[uid] = span.get(uid, 0) + nf
+        for rg in self.regions:
+            for x in rg.visual + rg.sounds:
+                if x.fade:
+                    x.fade = x.fade[:2] + (float(span[x.uid] / F),)
 
         def source(q0):  # -> секунды таймлайна от начала клипа до начала куска
             return lambda x: max(0.0, q0 - first.setdefault(x.uid, q0))
@@ -2975,7 +3101,7 @@ class Props:
         self.pressed = False
         self._sig = sig
         shown = frozenset(self.app.selection)  # то же выделение — панель остаётся прокрученной, где была
-        top = self.canvas.yview()[0] if shown == self._shown else 0.0
+        top = self.canvas.canvasy(0) if shown == self._shown else 0.0
         self._shown = shown
         self._clear()
         clips = [c for c in self.app.clips if c["uid"] in self.app.selection]
@@ -2997,23 +3123,29 @@ class Props:
         else:
             self._project_view()
         self._bind_wheel(self.body)
-        self.canvas.yview_moveto(top)
+        self.canvas.yview_moveto(0.0)
+        if top > 0:  # высота новой панели известна только после раскладки
+            self.canvas.update_idletasks()
+            self._update_scroll()
+            self.canvas.yview_moveto(top / max(1, self.inner.winfo_reqheight()))
 
-    def _slider(self, label, lo, hi, value, on_set, fmt=lambda v: f"{v}%", visual=False, rebuild=False):
+    def _slider(self, label, lo, hi, value, on_set, fmt=lambda v: f"{v}%", visual=False, rebuild=False, mixed=False):
         """Ползунок с подписью. on_set(v) меняет выбранное (найденное заново по uid) и возвращает False,
         если менять нечего или нельзя (ползунок тогда возвращается). Одно перетаскивание — один шаг
         в истории. visual — меняется кадр (воспроизведение при этом ставится на паузу); rebuild — после
-        перетаскивания панель пересобирается (меняются и другие строки). -> {"scale", "show", "enable"}."""
+        перетаскивания панель пересобирается (меняются и другие строки). mixed — у выбранных клипов значения
+        разные: ползунок ничего не показывает, пока его не тронут. -> {"scale", "show", "enable"}."""
         self._section(label)
         row = tk.Frame(self.body, bg=C["panel"])
         row.pack(fill="x")
-        val_lbl = tk.Label(row, text=fmt(value), font=F["small"], bg=C["panel"], fg=C["dim"], width=5, anchor="e")
+        val_lbl = tk.Label(row, text="разное" if mixed else fmt(value), font=F["small"], bg=C["panel"], fg=C["dim"],
+                           width=6 if mixed else 5, anchor="e")
         val_lbl.pack(side="right")
         scale = dark_scale(row, from_=lo, to=hi, resolution=1, length=px(170))
         self._building = True
         scale.set(value)
         self._building = False
-        state = {"value": value}  # значение, которое сейчас показывает ползунок
+        state = {"value": None if mixed else value}  # значение, которое сейчас показывает ползунок
 
         def show(v):  # показать значение, ничего не меняя (отложенный command ползунка увидит, что менять нечего)
             state["value"] = v
@@ -3040,7 +3172,8 @@ class Props:
                     self.app.pause()
                 snap = self._snap if self._snap is not None else self.app.begin_transient()
                 if not on_set(v):
-                    show(state["value"])
+                    if state["value"] is not None:
+                        show(state["value"])
                     return
                 self._snap = snap
                 state["value"] = v
@@ -3055,14 +3188,18 @@ class Props:
                 self.on_playhead()  # ◆ «Обновить…» и число кадров, если правка создала ключевой кадр
 
         def live(v):
-            if not self._building:
-                apply(int(round(float(v))))
+            v = int(round(float(v)))
+            if not self._building and not (state["value"] is None and v == value):  # это ещё не правка, а показ панели
+                apply(v)
 
         def press(_e=None):
             self.pressed = True
 
         def commit(_e=None):
             self.pressed = False
+            if state["value"] is None and _e is not None and _e.keysym not in ("Left", "Right", "Up", "Down", "Home", "End",
+                                                                              "Prior", "Next", "??"):
+                return  # «разное», а через ползунок просто прошли клавишей Tab
             # Tk вызывает command ползунка с задержкой, поэтому значение берём прямо из него;
             # простой щелчок или Tab без изменения значения ничего не меняют
             try:
@@ -3163,6 +3300,28 @@ class Props:
         FlatButton(self.body, "Включить звук" if muted else "Выключить звук", icon="volume" if muted else "mute",
                    command=self.app.toggle_mute, tip="M").pack(fill="x", pady=(px(8), 0))
 
+    def _fade_controls(self, objs, visual, note):
+        """«Появление» и «Затухание» клипов objs; note — что именно при этом происходит."""
+        uids = [o["uid"] for o in objs]
+
+        def setter(key):
+            def set_fade(v):
+                cur = [o for o in map(self.app.find, uids) if o is not None]
+                for o in cur:
+                    if v:
+                        o[key] = v / 10
+                    else:
+                        o.pop(key, None)
+                return bool(cur)
+            return set_fade
+
+        for key, name in (("fin", "Появление"), ("fout", "Затухание")):
+            self._slider(name, 0, int(FADE_MAX * 10), int(round(objs[0].get(key, 0.0) * 10)), setter(key), visual=visual,
+                         fmt=lambda v: f"{v / 10:.1f} с".replace(".", ",") if v else "нет",
+                         mixed=len({o.get(key, 0.0) for o in objs}) > 1)
+        tk.Label(self.body, text=note, font=F["tiny"], bg=C["panel"], fg=C["faint"], wraplength=px(225),
+                 justify="left").pack(anchor="w")
+
     def _size_now(self, it):
         """«Размер» клипа в момент под курсором (с ключевыми кадрами — по ним), %."""
         key = ANIM_KEYS[it["kind"]][2]
@@ -3243,8 +3402,10 @@ class Props:
         self._kv("Начало", fmt_time(it["start"]))
         self._kv("Длительность", fmt_time(ilen(it)))
 
-    def _actions(self):
+    def _actions(self, join=False):
         self._section("Действия")
+        if join:
+            FlatButton(self.body, "Склеить", icon="join", command=self.app.join, tip="J").pack(fill="x", pady=px(2))
         FlatButton(self.body, "Дублировать", icon="copy", command=self.app.duplicate,
                    tip="Ctrl+D").pack(fill="x", pady=px(2))
         FlatButton(self.body, "Удалить", icon="delete", command=self.app.delete_selected, kind="danger",
@@ -3352,6 +3513,7 @@ class Props:
                             command=lambda: set_prop("outline", bool(outline.get())))
         cb.pack(anchor="w", pady=(px(12), 0))
         self._motion_controls(it, size)
+        self._fade_controls([it], True, "Текст плавно проступает и исчезает")
         self._item_times(it)
         self._actions()
 
@@ -3397,8 +3559,10 @@ class Props:
         self._motion_controls(it, size, full_btn)
         if it["kind"] == "video":
             self._speed_controls(it, True)
-        if it["kind"] == "video" and m.get("hasAudio"):
+        snd = it["kind"] == "video" and m.get("hasAudio")
+        if snd:
             self._volume_controls([it])
+        self._fade_controls([it], True, "Картинка плавно проступает и исчезает" + (", звук — вместе с ней" if snd else ""))
         self._item_times(it)
         self._actions()
 
@@ -3407,12 +3571,13 @@ class Props:
         self._file_label(self.app.media.get(it.get("mid"), {}))
         self._speed_controls(it, False)
         self._volume_controls([it])
+        self._fade_controls([it], False, "Звук плавно нарастает и затихает")
         self._item_times(it)
         self._actions()
 
     def _mixed_view(self, n):
         self._title(f"Выбрано: {n}")
-        self._actions()
+        self._actions(join=True)
 
     def _clip_view(self, sel):
         c = sel[0]
@@ -3425,6 +3590,8 @@ class Props:
         self._kv("Длительность", fmt_time(clen(c)))
         self._speed_controls(c, bool(m.get("hasVideo")))
         self._volume_controls(sel)
+        self._fade_controls(sel, bool(m.get("hasVideo")), "Из чёрного и в чёрный, звук — вместе с картинкой"
+                            if m.get("hasVideo") else "Звук плавно нарастает и затихает")
         if m.get("hasVideo"):
             self._transition_controls(c)
         self._section("Действия")
@@ -3448,11 +3615,13 @@ class Props:
         self._title(f"Выбрано клипов: {len(sel)}")
         self._kv("Общая длительность", fmt_time(sum(clen(c) for c in sel)))
         self._volume_controls(sel)
+        self._fade_controls(sel, True, "У каждого из выбранных клипов: из чёрного и в чёрный, вместе со звуком")
         uids = {c["uid"] for c in sel}
         if self.app._tr_clips(uids):
             self._section("Переход")
             self._transition_button(uids)
         self._section("Действия")
+        FlatButton(self.body, "Склеить", icon="join", command=self.app.join, tip="J").pack(fill="x", pady=px(2))
         FlatButton(self.body, "Дублировать", icon="copy", command=self.app.duplicate).pack(fill="x", pady=px(2))
         FlatButton(self.body, "Удалить", icon="delete", command=self.app.delete_selected,
                    kind="danger").pack(fill="x", pady=px(2))
@@ -3466,7 +3635,7 @@ class Props:
         self._kv("Клипов", str(len(self.app.clips) + len(self.app.items)))
         self._section("Горячие клавиши")
         keys = [
-            ("Пробел", "пуск / пауза"), ("S", "разрезать"), ("Q", "обрезать слева до курсора"),
+            ("Пробел", "пуск / пауза"), ("S", "разрезать"), ("J", "склеить обратно"), ("Q", "обрезать слева до курсора"),
             ("W", "обрезать справа от курсора"), ("Delete", "удалить выбранное (в медиатеке — убрать файл)"),
             ("Ctrl+D", "дублировать"),
             ("M", "звук клипа вкл/выкл"), ("T", "добавить текст"), ("K", "ключевой кадр (движение)"),
@@ -3510,6 +3679,7 @@ class Timeline:
                    padx=8).pack(side="left", padx=(0, px(2)))
         for text, icon, tip, cmd in [
             ("Разрезать", "cut", "Разрезать клип в позиции курсора (S)", app.split),
+            ("Склеить", "join", "Склеить разрезанный клип обратно (J)", app.join),
             ("Обрезать слева", "trimstart", "Удалить начало клипа до курсора (Q)", app.trim_start),
             ("Обрезать справа", "trimend", "Удалить конец клипа после курсора (W)", app.trim_end),
             ("Дублировать", "copy", "Дублировать выбранные клипы (Ctrl+D)", app.duplicate),
@@ -3569,10 +3739,15 @@ class Timeline:
 
     def _fit_bar(self):
         """В узком окне ползунок масштаба уступает место подписи «N клип(ов) · время»
-        (масштаб остаётся на кнопках − / +, «Вписать» и Ctrl+колесе)."""
-        sc = self.zoom_scale
-        others = sum(w.winfo_reqwidth() for w in self.bar.pack_slaves() if w is not sc)
-        show = self.bar.winfo_width() >= others + sc.winfo_reqwidth() + px(60)  # px(60) — отступы кнопок
+        (масштаб остаётся на кнопках − / +, «Вписать» и Ctrl+колесе), а в самом узком прячется и подпись."""
+        sc, info = self.zoom_scale, self.info
+        room = self.bar.winfo_width() - px(60)  # px(60) — отступы кнопок
+        room -= sum(w.winfo_reqwidth() for w in self.bar.pack_slaves() if w not in (sc, info)) + info.winfo_reqwidth()
+        if room >= 0 and not info.winfo_manager():
+            info.pack(side="right", padx=px(14), after=self.zoomout_btn)
+        elif room < 0 and info.winfo_manager():
+            info.pack_forget()
+        show = room >= sc.winfo_reqwidth()
         if show and not sc.winfo_manager():
             sc.pack(side="right", padx=px(4), before=self.zoomout_btn)
         elif not show and sc.winfo_manager():
@@ -3912,6 +4087,7 @@ class Timeline:
         clip = e.clip
         sel = clip["uid"] in app.selection
         m = app.media.get(clip["mid"])
+        self._draw_fades(clip, x0, x1, y0, y1)
         if sel:
             c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline=C["accent"], width=px(2))
         else:
@@ -3945,6 +4121,14 @@ class Timeline:
         if sel and wbox > px(18):  # ручки обрезки
             self._draw_handles(x0, x1, y0, y1)
 
+    def _draw_fades(self, clip, x0, x1, y0, y1):
+        """Появление и затухание: затенённые углы клипа, как в звуковых редакторах."""
+        for x, d in zip((x0, x1), (fades(clip)[0], -fades(clip)[1])):
+            if d:
+                xe = x + d * self.pps
+                self.canvas.create_polygon(x, y0, xe, y0, x, y1, fill="#000000", stipple="gray50", outline="")
+                self.canvas.create_line(x, y1, xe, y0, fill="#ffffff")
+
     def _draw_handles(self, x0, x1, y0, y1):
         hy0, hy1 = y0 + (y1 - y0) * 0.3, y1 - (y1 - y0) * 0.3
         self.canvas.create_rectangle(x0 + px(3), hy0, x0 + px(6), hy1, fill="#ffffff", outline="")
@@ -3958,6 +4142,7 @@ class Timeline:
         c.create_rectangle(x0, y0, x1, y1, fill=C[fill], outline="")
         if k == "audio" and m:
             self._draw_wave(it, m, x0, x1, y0, y1, W, color=C["wave_aud"], bg="#16263a")
+        self._draw_fades(it, x0, x1, y0, y1)
         sel = it["uid"] in app.selection
         if sel:
             c.create_rectangle(x0 + 1, y0 + 1, x1 - 1, y1 - 1, outline=C["accent"], width=px(2))
@@ -4402,8 +4587,9 @@ class Timeline:
                 app.split_at(t)
             elif any(i is item for i in app.items) and can_cut():  # клип мог исчезнуть, пока открыто меню
                 app.checkpoint()
-                app.split_item(item, t)
+                right = app.split_item(item, t)
                 app.after_edit()
+                app._note_cut([(uid, right["uid"])])
 
         def edit_text():
             if any(i is item for i in app.items):
@@ -4421,6 +4607,8 @@ class Timeline:
                 menu.add_command(label="Изменить текст", command=edit_text)
             if item is None or can_cut():
                 menu.add_command(label="Разрезать здесь", command=cut)
+            if app._seams_to_join(t, uid):
+                menu.add_command(label="Склеить", accelerator="J", command=lambda: app.join(t, uid))
             menu.add_command(label="Дублировать", accelerator="Ctrl+D", command=app.duplicate)
             if item is None or item["kind"] in ("video", "audio"):
                 menu.add_command(label="Включить звук" if all_muted else "Выключить звук", accelerator="M",
@@ -4644,6 +4832,8 @@ class ExportDialog:
             return False, "у клипов изменена скорость или включено «Назад» — нужно перекодирование"
         if any(c.get("tr") for c in self.app.clips):
             return False, "между клипами есть переходы — нужно перекодирование"
+        if any(any(fades(c)) for c in self.app.clips):
+            return False, "у клипов есть появление или затухание — нужно перекодирование"
         if not self.app.ffprobe:
             return False, "не найден ffprobe"
         ms = [self.app.media.get(c["mid"]) for c in self.app.clips]
@@ -4993,6 +5183,7 @@ class App:
         self.name = "Мой проект"
         self.project_path = None
         self.undo_stack: list[str] = []
+        self._cut = (None, set(), frozenset(), 0.0)  # последний разрез, см. _note_cut
         self.redo_stack: list[str] = []
         self.ui_queue: queue.Queue = queue.Queue()
         self.quick_pool = concurrent.futures.ThreadPoolExecutor(2, thread_name_prefix="probe")
@@ -5479,6 +5670,8 @@ class App:
         """Режет клип свободной дорожки в момент t (без записи в историю); правая часть — на той же дорожке."""
         d = t - it["start"]
         right = dict(clone(it), uid=new_uid(), start=t)
+        right.pop("fin", None)  # появление остаётся в начале левой части, затухание — в конце правой
+        it.pop("fout", None)
         if right.get("kf"):  # движение на обеих частях то же, что было: кадры правой — от её начала
             right["kf"] = [dict(k, t=k["t"] - d) for k in right["kf"]]
         if it["kind"] in ("video", "audio"):
@@ -5748,9 +5941,9 @@ class App:
         its = self._items_under(t)
         if its:  # сначала выбранные клипы на других дорожках, иначе главная дорожка
             self.checkpoint()
-            for it in its:
-                self.split_item(it, t)
+            pairs = [(it["uid"], self.split_item(it, t)["uid"]) for it in its]
             self.after_edit()
+            self._note_cut(pairs)
             return
         self.split_at(t)
 
@@ -5765,11 +5958,76 @@ class App:
         right = clone(clip)
         right["uid"] = new_uid()
         right.pop("tr", None)  # переход остаётся в начале левой части
+        right.pop("fin", None)  # появление — тоже, затухание — в конце правой
+        clip.pop("fout", None)
         if is_rev(clip):  # задом наперёд: левая часть — конец файла
             clip["in"] = right["out"] = cut
         else:
             clip["out"] = right["in"] = cut
         self.clips.insert(e.index + 1, right)
+        self.after_edit()
+        self._note_cut([(clip["uid"], right["uid"])])
+
+    def _seams(self):
+        """Стыки, которые можно склеить: [(время, левый клип, правый клип)], сначала главная дорожка."""
+        L = self.layout()
+        return [(q.start, p.clip, q.clip) for p, q in zip(L, L[1:]) if can_join(p.clip, q.clip)] + \
+            [(b["start"], a, b) for a in self.items for b in self.items if a is not b and can_join(a, b)]
+
+    def _note_cut(self, pairs):
+        """Запоминает только что сделанный разрез: пары (левый uid, правый uid) и что было выбрано."""
+        self._cut = (self.undo_stack[-1], set(pairs), frozenset(self.selection), self.playhead)
+
+    def _seams_to_join(self, t, uid=None):
+        """Стыки, которые склеит «Склеить». Выбрано несколько клипов — все стыки между ними. Иначе один: стык
+        прямо у курсора t, последний разрез, стык выбранного клипа, стык клипов под курсором — что найдётся
+        раньше. Сразу после разреза — всегда он. uid — клип, на котором открыто меню (t — место щелчка)."""
+        seams, sel = self._seams(), self.selection
+        inner = [x for x in seams if x[1]["uid"] in sel and x[2]["uid"] in sel]
+
+        def of(uids):
+            return [x for x in seams if x[1]["uid"] in uids or x[2]["uid"] in uids]
+
+        def nearest(found):
+            return [min(found, key=lambda x: abs(x[0] - t))] if found else []
+
+        if uid is not None:
+            return inner or nearest(of({uid}))
+        snap, pairs, was, ph = self._cut
+        fresh = [x for x in seams if (x[1]["uid"], x[2]["uid"]) in pairs] \
+            if self.undo_stack and self.undo_stack[-1] is snap else []  # после разреза ничего не правили
+        same = bool(fresh) and sel == was
+        if same and abs(t - ph) < 1e-6:
+            return fresh
+        if len(sel) > 1 and not same:
+            return inner
+        mine = of(sel)
+        here = [x for x in mine + seams if abs(x[0] - t) <= 0.03]
+        if here:
+            return here[:1]
+        under = [x for x in seams if x[0] - clen(x[1]) <= t <= x[0] + clen(x[2])]
+        if any(x in mine or same and x in under for x in fresh):  # курсор недалеко: далёкий стык не трогаем
+            return fresh
+        return nearest(mine or under)
+
+    def join(self, t=None, uid=None):
+        """«Склеить» — обратное «Разрезать». Без аргументов — у курсора, t и uid — из меню клипа."""
+        self.props.flush_pending()
+        self._sync_playhead()
+        todo = self._seams_to_join(self.playhead if t is None else t, uid)
+        if not todo:
+            self.toast("Склеить можно соседние части одного клипа, если между ними ничего не вырезано", 3500)
+            return
+        self.checkpoint()
+        gone = {}  # uid правой части -> uid левой, в которую она вошла
+        for _, a, b in sorted(todo, key=lambda x: x[0], reverse=True):  # справа налево: b уже со всем, что за ним
+            if can_join(a, b):  # целая цепочка картинок или текстов может выйти длиннее MAX_STILL
+                join_into(a, b)
+                gone[b["uid"]] = a["uid"]
+        self.clips = [c for c in self.clips if c["uid"] not in gone]
+        self.items = [i for i in self.items if i["uid"] not in gone]
+        while any(u in gone for u in self.selection):
+            self.selection = {gone.get(u, u) for u in self.selection}
         self.after_edit()
 
     def trim_start(self):
@@ -6058,7 +6316,7 @@ class App:
         m = self.media.get(e.clip["mid"]) if e else None
         if m:
             c = e.clip
-            tm = {"cout": c["out"], "speed": speed_of(c), "rev": is_rev(c)}
+            tm = {"cout": c["out"], "speed": speed_of(c), "rev": is_rev(c), "fade": fade_on(c, a - e.start, b - e.start)}
             if m["hasVideo"]:
                 rg.visual.append(Layer("main", m, c["uid"], e.start, c["in"], None, **tm))
                 d = tr_len(c)
@@ -6067,7 +6325,7 @@ class App:
                     pm = self.media.get(p["mid"]) if p else None
                     rg.tr = (c["tr"]["kind"], d, Layer("main", pm, p["uid"], 0.0, p["in"], None, cout=p["out"],
                                                        speed=speed_of(p), rev=is_rev(p))
-                             if pm and pm["hasVideo"] else None)
+                             if pm and pm["hasVideo"] and not fades(p)[1] else None)  # угас — переход из чёрного
             else:
                 rg.hint = "♪  " + m["name"]  # звуковой файл на главной дорожке (и с выключенным звуком)
             if audible(m, c):
@@ -6075,10 +6333,11 @@ class App:
         text_ok = drawtext_ok(self.ffmpeg)
         for it in sorted((i for i in self.items if i["start"] <= probe_t < item_end(i)), key=lambda i: i["track"]):
             k, m = it["kind"], self.media.get(it.get("mid"))
-            tm = {"cout": it["out"], "speed": speed_of(it), "rev": is_rev(it)}
+            tm = {"cout": it["out"], "speed": speed_of(it), "rev": is_rev(it),
+                  "fade": fade_on(it, a - it["start"], b - it["start"])}
             if k == "text":
                 if text_ok:
-                    rg.visual.append(Layer("text", None, it["uid"], it["start"], 0.0, clone(it)))
+                    rg.visual.append(Layer("text", None, it["uid"], it["start"], 0.0, clone(it), fade=tm["fade"]))
             elif k in ("video", "image") and m:
                 rg.visual.append(Layer(k, m, it["uid"], it["start"], it["in"], clone(it), **tm))
             if k in ("video", "audio") and m and audible(m, it):
@@ -6133,6 +6392,15 @@ class App:
         # клип с множеством ключевых кадров: каждые KF_CHUNK кадров — новый регион (выражения движения короче)
         extra += [i["start"] + k["t"] for i in self.items if i["kind"] in ANIM_KEYS
                   for k in (i.get("kf") or [])[KF_CHUNK::KF_CHUNK] if 0 < k["t"] < ilen(i)]
+        # картинка появляется или гаснет — свой регион: остальной клип идёт обычным, быстрым путём
+        spans = [(e.clip, e.start, e.end) for e in L] + [(i, i["start"], item_end(i)) for i in self.items]
+        soft = [x for c, a, b in spans if c.get("kind") != "audio"
+                for fin, fout in [fades(c)] for x in ([a + fin] if fin else []) + ([b - fout] if fout else [])]
+        if job is None:  # в просмотре звук с другой скоростью на каждом крае на миг затихает: там лишнего края не будет
+            loud = [(a, b) for c, a, b in spans if speed_of(c) != 1 and self.media.get(c.get("mid"))
+                    and audible(self.media[c["mid"]], c)]
+            soft = [x for x in soft if not any(a < x < b for a, b in loud)]
+        extra += soft
         for x in extra:
             if not t0 < x < T:
                 continue
@@ -6616,7 +6884,7 @@ class App:
             "media": [self.media[mid]["path"] for mid in order],
             "library": [mid in self.media_order for mid in order],
             "clips": [dict({"m": index[c["mid"]], "in": round(c["in"], 4), "out": round(c["out"], 4),
-                            "volume": c["volume"], "muted": c["muted"]}, **self._speed_data(c),
+                            "volume": c["volume"], "muted": c["muted"]}, **self._speed_data(c), **self._fade_data(c),
                            **({"tr": c["tr"]} if c.get("tr") else {}))
                       for c in self.clips if c["mid"] in index],
             "items": [self._item_data(it, index) for it in self.items
@@ -6639,6 +6907,16 @@ class App:
         return clamp(to_float(d.get("speed"), 1.0), 0.25, 4.0), bool(d.get("rev"))
 
     @staticmethod
+    def _fade_data(c):
+        """Появление и затухание для файла проекта — только если они есть."""
+        return {k: round(c[k], 2) for k in ("fin", "fout") if c.get(k)}
+
+    @staticmethod
+    def _parse_fades(d):
+        got = {k: clamp(to_float(d.get(k)), 0.0, FADE_MAX) for k in ("fin", "fout")}
+        return {k: v for k, v in got.items() if v > 0}
+
+    @staticmethod
     def _parse_tr(d):
         """Переход из записи файла проекта: {"tr": {"kind", "dur"}} или {} (его нет или запись испорчена)."""
         tr = d.get("tr")
@@ -6651,7 +6929,7 @@ class App:
         """Клип свободной дорожки для файла проекта: только ключи его вида."""
         k = it["kind"]
         d = {"kind": k, "track": it["track"], "start": round(it["start"], 4), "in": round(it["in"], 4),
-             "out": round(it["out"], 4)}
+             "out": round(it["out"], 4), **App._fade_data(it)}
         if k != "text":
             d["m"] = index[it["mid"]]
         if k in ("video", "audio"):
@@ -6747,6 +7025,7 @@ class App:
                 kf = self._parse_kf(d.get("kf"), it)
                 if kf:
                     it["kf"] = kf
+            it.update(self._parse_fades(d))
             return it
         except (KeyError, TypeError, ValueError, AttributeError):
             return None
@@ -6886,7 +7165,7 @@ class App:
                     continue
                 self.clips.append({"uid": new_uid(), "mid": mid, "in": a, "out": b,
                                    "volume": clamp(to_float(c.get("volume"), 1.0), 0.0, 2.0),
-                                   "muted": bool(c.get("muted")), "speed": speed, "rev": rev,
+                                   "muted": bool(c.get("muted")), "speed": speed, "rev": rev, **self._parse_fades(c),
                                    **(self._parse_tr(c) if self.media[mid]["hasVideo"] else {})})
             for d in data.get("items") or []:  # в файле версии 1 их нет
                 it = self._parse_item(d, idx_to_mid)
@@ -7056,7 +7335,7 @@ class App:
 
     # --- клавиатура
     VK = {83: "S", 81: "Q", 87: "W", 77: "M", 68: "D", 90: "Z", 89: "Y", 65: "A", 69: "E", 73: "I", 79: "O",
-          84: "T", 75: "K"}
+          84: "T", 75: "K", 74: "J"}
 
     def _click_focus(self, ev):
         """Щелчок мимо поля ввода (ползунок, полоса прокрутки) снимает с него фокус,
@@ -7109,6 +7388,8 @@ class App:
             action()
         elif letter == "S":
             self.split()
+        elif letter == "J":
+            self.join()
         elif letter == "Q":
             self.trim_start()
         elif letter == "W":

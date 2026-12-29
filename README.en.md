@@ -49,6 +49,9 @@ The new `LiteCut.exe` appears in the project folder.
   under the playhead is shown.
 - **Timeline**: frame thumbnails and audio waveform, zoom, scrolling, snapping to clip edges.
 - **Split** a clip at the playhead (S).
+- **Join** split parts back (J, the «Склеить» button): neighbouring parts of one clip with nothing cut
+  out between them become a single clip again. It joins the latest cut or the one at the playhead;
+  with several clips selected, every cut between them.
 - **Trim** a clip: drag its edge with the mouse, or press Q (remove the part before the playhead)
   and W (remove the part after the playhead). Trimmed parts come back the same way: drag the edge
   back. To extend a clip to the left, bring its start to the left border of the window and hold:
@@ -77,9 +80,15 @@ The new `LiteCut.exe` appears in the project folder.
   (Size): the second keyframe is added by itself, and the clip moves from one point to the other.
   The diamonds on the clip in the timeline are its keyframes: click a diamond to put the playhead
   on it; «✕» in the panel removes that keyframe.
-- **Transitions** in the spirit of old PowerPoint, 16 of them: blinds, checkerboard, comb, random
-  bars, dissolve, clock, wheel, diamond, push, doors, cube, flip, newsflash, vortex, fly away and
-  bounce. Select a main track clip and open the list under «Переход» (Transition) in the panel on
+- **Fade in and fade out**: the sliders «Появление» (Fade in) and «Затухание» (Fade out)
+  in the panel on the right, from 0 to 3 seconds. A main track clip comes out of black and goes into
+  black; pictures, overlay videos and text gradually appear and disappear. The sound rises and falls
+  with the picture; music on a separate track has the same sliders. Slanted corners on the clip in
+  the timeline show its fades.
+- **Transitions**, 18 of them: the calm «Плавная смена» (Crossfade) and «Через чёрный» (Through
+  black), and 16 in the spirit of old PowerPoint: blinds, checkerboard, comb, random bars, dissolve,
+  clock, wheel, diamond, push, doors, cube, flip, newsflash, vortex, fly away and bounce.
+  Select a main track clip and open the list under «Переход» (Transition) in the panel on
   the right, or right-click the clip → «Переход…». The transition plays at the start of that clip
   for 0.2 to 3 seconds: the previous clip freezes on its last frame, and the video length and the
   sound do not change. There is also «Случайный» (Random) and «Применить ко всем клипам» (Apply to
@@ -94,7 +103,7 @@ The new `LiteCut.exe` appears in the project folder.
   fraction of a second for phone videos). Volume and mute still work; aspect ratio and resolution
   stay as in the source. Available when all clips come from videos of the same format, the
   project has no extra tracks (overlays, text, audio) or transitions, and no clip has a changed
-  speed or «Назад» (Reverse) turned on.
+  speed, «Назад» (Reverse) turned on, or a fade.
 - **Compress to 20 MB** (the «Сжать до 20 МБ» button in the export window): makes a file that
   fits Discord's free upload limit (20 MB). Resolution and quality are chosen automatically from
   the video length, and the file comes out under 20 MB. Videos longer than 14:48 do not fit
@@ -103,8 +112,8 @@ The new `LiteCut.exe` appears in the project folder.
 - **Projects**: «Проект → Сохранить» (Project → Save) creates a `.lcut` file. Your work is also
   saved automatically and restored on the next launch. If a source file goes missing, the previous
   version of the project is kept in `%LOCALAPPDATA%\LiteCut\восстановление-….lcut`. A project
-  saved by version 1.3 also opens in older versions: in 1.2 without transitions, in 1.1 also
-  without speed, reverse and motion.
+  saved by version 1.4 also opens in older versions: in 1.3 without fades and the two new
+  transitions, in 1.2 without any transitions, in 1.1 also without speed, reverse and motion.
 - If you open the program a second time, it asks whether you want a second window. Autosave is
   off in the second window so it cannot overwrite the work in the first one.
 
@@ -116,6 +125,7 @@ Letter keys also work with the Russian keyboard layout.
 |---|---|
 | Space | play / pause |
 | S | split |
+| J | join the split parts back |
 | Q / W | trim the start / end up to the playhead |
 | Delete | delete the selected clips; in the media library, remove the file from the project |
 | Ctrl+D | duplicate |
